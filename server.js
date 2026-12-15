@@ -29,6 +29,7 @@ const pokerLogic = require('./pokerLogic');
 const minasLogic = require('./minas');
 const hiloLogic = require('./hilo');
 const carreras = require('./carreras');
+const deportes = require('./deportes');
 
 const BOT_TOKEN = process.env.BOT_TOKEN || '';
 const ADMIN_SECRET = process.env.ADMIN_SECRET || '';
@@ -1128,6 +1129,80 @@ app.post('/api/carreras/bet', requireTelegramUser, async function (req, res) {
       parseInt(req.body.horse, 10),
       parseInt(req.body.amount, 10)
     );
+    if (r.error) return res.status(400).json(r);
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---------- APUESTAS DEPORTIVAS ----------
+// Momios dinámicos por pozos (ver deportes.js). Requieren cuenta real:
+// el pago es posterior al partido, así que no hay modo invitado; sin
+// sesión válida requireTelegramUser responde 401.
+app.post('/api/deportes/events', requireTelegramUser, async function (req, res) {
+  try {
+    var u = await getOrCreateUser(req.tgUser.id, req.tgUser.username, req.tgUser.first_name);
+    var data = await deportes.listEventsForPlayer(req.tgUser.id);
+    data.balance = Number(u.balance) || 0;
+    res.json(data);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/deportes/bet', requireTelegramUser, async function (req, res) {
+  try {
+    await getOrCreateUser(req.tgUser.id, req.tgUser.username, req.tgUser.first_name);
+    var r = await deportes.placeBet(
+      req.tgUser.id,
+      parseInt(req.body.eventId, 10),
+      String(req.body.outcome || ''),
+      req.body.amount
+    );
+    if (r.error) return res.status(400).json(r);
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Panel admin de deportes: crear y ver eventos lo puede hacer el staff,
+// pero liquidar y anular (mueven saldos de jugadores) solo el admin.
+app.post('/api/admin/deportes/events', requireStaffOrAdmin, async function (req, res) {
+  try {
+    res.json(await deportes.listEventsAdmin());
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/deportes/create', requireStaffOrAdmin, async function (req, res) {
+  try {
+    var r = await deportes.createEvent(req.body || {});
+    if (r.error) return res.status(400).json(r);
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/deportes/settle', requireStaffOrAdmin, requireOnlyAdmin, async function (req, res) {
+  try {
+    var r = await deportes.settleEvent(
+      parseInt(req.body.eventId, 10),
+      String(req.body.result || '')
+    );
+    if (r.error) return res.status(400).json(r);
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/deportes/void', requireStaffOrAdmin, requireOnlyAdmin, async function (req, res) {
+  try {
+    var r = await deportes.voidEvent(parseInt(req.body.eventId, 10));
     if (r.error) return res.status(400).json(r);
     res.json(r);
   } catch (e) {

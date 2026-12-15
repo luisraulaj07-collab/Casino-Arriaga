@@ -121,6 +121,43 @@ async function initDb() {
       );
     `);
 
+    // Apuestas deportivas: eventos creados por el admin con momios
+    // dinámicos por pozos (ver deportes.js). pool_draw es NULL en
+    // deportes sin empate (americano, básquetbol, box, béisbol).
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS sports_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sport TEXT NOT NULL,
+        home_team TEXT NOT NULL,
+        away_team TEXT NOT NULL,
+        starts_at TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'open',
+        margin REAL NOT NULL DEFAULT 0.05,
+        seed_liquidity REAL NOT NULL DEFAULT 5000,
+        pool_home REAL NOT NULL DEFAULT 0,
+        pool_draw REAL,
+        pool_away REAL NOT NULL DEFAULT 0,
+        result TEXT,
+        max_bet INTEGER NOT NULL DEFAULT 10000,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+
+    // Apuestas deportivas de jugadores. locked_odd es el momio mostrado
+    // al momento de apostar (congelado): el pago es amount × locked_odd.
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS sports_bets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        outcome TEXT NOT NULL,
+        amount INTEGER NOT NULL,
+        locked_odd REAL NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+
     console.log(
       "Tablas inicializadas correctamente en " + (usingTurso ? "Turso." : "la base local (file:local.db).")
     );

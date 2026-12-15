@@ -128,6 +128,46 @@
     <div id="usersList"></div>
   </div>
 
+  <!-- Crear evento deportivo (momios dinámicos por pozos) -->
+  <div class="panel" id="sportsCreatePanel" style="display:none">
+    <div class="section-title">Apuestas deportivas — crear evento</div>
+    <div class="row" style="flex-wrap:wrap">
+      <select id="spSport">
+        <option value="futbol">Fútbol (local/empate/visita)</option>
+        <option value="americano">Americano (ganador)</option>
+        <option value="basquetbol">Básquetbol (ganador)</option>
+        <option value="box">Box (ganador)</option>
+        <option value="beisbol">Béisbol (ganador)</option>
+      </select>
+      <input type="datetime-local" id="spStartsAt">
+    </div>
+    <div class="row" style="flex-wrap:wrap">
+      <input type="text" id="spHome" placeholder="Equipo local">
+      <input type="text" id="spAway" placeholder="Equipo visita">
+    </div>
+    <div class="row" style="flex-wrap:wrap">
+      <input type="number" id="spOddHome" step="0.01" min="1.01" placeholder="Momio local (ej. 1.20)">
+      <input type="number" id="spOddDraw" step="0.01" min="1.01" placeholder="Momio empate (ej. 5.50)">
+      <input type="number" id="spOddAway" step="0.01" min="1.01" placeholder="Momio visita (ej. 9.00)">
+    </div>
+    <div class="row" style="flex-wrap:wrap">
+      <input type="number" id="spLiquidity" step="1" min="1" value="5000" placeholder="Liquidez semilla">
+      <input type="number" id="spMargin" step="0.5" min="0" max="49" value="5" placeholder="Margen casa %">
+      <input type="number" id="spMaxBet" step="1" min="1" value="10000" placeholder="Apuesta máxima">
+    </div>
+    <div class="msg" id="spPreview" style="text-align:left"></div>
+    <div class="row">
+      <button id="spCreateBtn">Crear evento</button>
+    </div>
+    <div class="msg" id="spCreateMsg"></div>
+  </div>
+
+  <!-- Eventos deportivos: pozos, exposición y liquidación -->
+  <div class="panel" id="sportsListPanel" style="display:none">
+    <div class="section-title">Apuestas deportivas — eventos</div>
+    <div id="sportsList"></div>
+  </div>
+
   <!-- Historial de movimientos -->
   <div class="panel" id="movementsPanel" style="display:none">
     <div class="section-title">Historial de movimientos</div>
@@ -167,7 +207,23 @@
     rechargeBtn: document.getElementById('rechargeBtn'),
     rechargeMsg: document.getElementById('rechargeMsg'),
     movementsPanel: document.getElementById('movementsPanel'),
-    movementsList: document.getElementById('movementsList')
+    movementsList: document.getElementById('movementsList'),
+    sportsCreatePanel: document.getElementById('sportsCreatePanel'),
+    sportsListPanel: document.getElementById('sportsListPanel'),
+    sportsList: document.getElementById('sportsList'),
+    spSport: document.getElementById('spSport'),
+    spStartsAt: document.getElementById('spStartsAt'),
+    spHome: document.getElementById('spHome'),
+    spAway: document.getElementById('spAway'),
+    spOddHome: document.getElementById('spOddHome'),
+    spOddDraw: document.getElementById('spOddDraw'),
+    spOddAway: document.getElementById('spOddAway'),
+    spLiquidity: document.getElementById('spLiquidity'),
+    spMargin: document.getElementById('spMargin'),
+    spMaxBet: document.getElementById('spMaxBet'),
+    spPreview: document.getElementById('spPreview'),
+    spCreateBtn: document.getElementById('spCreateBtn'),
+    spCreateMsg: document.getElementById('spCreateMsg')
   };
 
   el.secret.value = sessionStorage.getItem('cpg_staff_secret') || '';
@@ -326,6 +382,8 @@
     el.rechargePanel.style.display = 'none';
     el.usersPanel.style.display = 'none';
     el.movementsPanel.style.display = 'none';
+    el.sportsCreatePanel.style.display = 'none';
+    el.sportsListPanel.style.display = 'none';
   }
 
   function loadPanel() {
@@ -375,11 +433,202 @@
       el.rechargePanel.style.display = allUsers.length ? '' : 'none';
       renderFilteredUsers();
       renderMovements(data.movements || []);
+      loadSports();
     })
     .catch(function() {
       el.err.textContent = 'Error de conexión al cargar el panel.';
     });
   }
+
+  // ---------- Apuestas deportivas ----------
+  function spOutcomes() {
+    return el.spSport.value === 'futbol' ? ['home', 'draw', 'away'] : ['home', 'away'];
+  }
+
+  // Misma fórmula del servidor: los momios que verán los jugadores ya
+  // traen el margen de la casa aplicado.
+  function spPreviewOdds() {
+    var outcomes = spOutcomes();
+    var inputs = { home: el.spOddHome, draw: el.spOddDraw, away: el.spOddAway };
+    var margin = (parseFloat(el.spMargin.value) || 0) / 100;
+    var invSum = 0;
+    var odds = {};
+    for (var i = 0; i < outcomes.length; i++) {
+      var o = parseFloat(inputs[outcomes[i]].value);
+      if (!o || o <= 1) return null;
+      odds[outcomes[i]] = o;
+      invSum += 1 / o;
+    }
+    var shown = {};
+    outcomes.forEach(function(outcome) {
+      var p = (1 / odds[outcome]) / invSum;
+      shown[outcome] = Math.max(1.01, Math.round(((1 - margin) / p) * 100) / 100);
+    });
+    return shown;
+  }
+
+  function spRefreshPreview() {
+    el.spOddDraw.style.display = el.spSport.value === 'futbol' ? '' : 'none';
+    var shown = spPreviewOdds();
+    if (!shown) {
+      el.spPreview.textContent = 'Escribe los momios iniciales para ver cómo los verán los jugadores.';
+      return;
+    }
+    var labels = {
+      home: el.spHome.value.trim() || 'Local',
+      draw: 'Empate',
+      away: el.spAway.value.trim() || 'Visita'
+    };
+    el.spPreview.textContent = 'Los jugadores verán: ' + spOutcomes().map(function(outcome) {
+      return labels[outcome] + ' x' + shown[outcome].toFixed(2);
+    }).join(' · ') + ' (ya con el margen aplicado; de ahí se mueven solos con las apuestas).';
+  }
+
+  function spApi(path, body) {
+    var payload = Object.assign({
+      adminSecret: el.secret.value.trim(),
+      staffName: el.staffName.value.trim()
+    }, body || {});
+    return fetch(path, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function(r) { return r.json(); });
+  }
+
+  function spOutcomeLabel(ev, outcome) {
+    if (outcome === 'home') return ev.homeTeam;
+    if (outcome === 'away') return ev.awayTeam;
+    return 'Empate';
+  }
+
+  function renderSportsEvents(events) {
+    el.sportsList.innerHTML = '';
+    if (!events.length) {
+      el.sportsList.innerHTML = '<div class="user-meta">No hay eventos deportivos todavía.</div>';
+      return;
+    }
+    events.forEach(function(ev) {
+      var box = document.createElement('div');
+      box.style.cssText = 'border-top:1px solid rgba(255,255,255,0.08);padding:10px 0;font-size:12px';
+
+      var title = document.createElement('div');
+      var statusText = ev.status === 'open'
+        ? (ev.closed ? 'Cerrado (ya inició, sin liquidar)' : 'Abierto')
+        : (ev.status === 'settled' ? 'Liquidado: ganó ' + spOutcomeLabel(ev, ev.result) : 'Anulado');
+      title.innerHTML = '';
+      var b = document.createElement('b');
+      b.style.color = 'var(--gold)';
+      b.textContent = ev.homeTeam + ' vs ' + ev.awayTeam;
+      title.appendChild(b);
+      title.appendChild(document.createTextNode(
+        ' · ' + ev.sportLabel + ' · ' +
+        new Date(ev.startsAt).toLocaleString('es-MX', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) +
+        ' · ' + statusText + ' · apostado $' + Math.round(ev.totalStaked)
+      ));
+      box.appendChild(title);
+
+      ev.outcomes.forEach(function(outcome) {
+        var line = document.createElement('div');
+        line.className = 'user-meta';
+        var t = ev.totals[outcome];
+        line.textContent =
+          spOutcomeLabel(ev, outcome) + ': momio x' + Number(ev.odds[outcome]).toFixed(2) +
+          ' · pozo $' + Math.round(ev.pools[outcome]) +
+          ' · ' + t.bets + ' apuesta(s), $' + Math.round(t.staked) +
+          ' · si gana pagas $' + Math.round(t.potentialPayout) +
+          ' · neto casa ' + (ev.exposure[outcome] >= 0 ? '+$' : '-$') + Math.abs(ev.exposure[outcome]);
+        box.appendChild(line);
+      });
+
+      if (ev.status === 'open') {
+        var actions = document.createElement('div');
+        actions.className = 'row';
+        actions.style.marginTop = '6px';
+        ev.outcomes.forEach(function(outcome) {
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'secondary';
+          btn.textContent = 'Ganó ' + spOutcomeLabel(ev, outcome);
+          btn.addEventListener('click', function() {
+            if (!confirm('¿Liquidar ' + ev.homeTeam + ' vs ' + ev.awayTeam + ' como ganador: ' +
+                spOutcomeLabel(ev, outcome) + '? Se paga a los ganadores y no se puede deshacer.')) return;
+            spApi('/api/admin/deportes/settle', { eventId: ev.id, result: outcome }).then(function(data) {
+              if (data.error) { alert(data.error); return; }
+              alert('Liquidado. Ganadores: ' + data.winners + ', pagado $' + data.paidOut + '.');
+              loadSports();
+              loadPanel();
+            }).catch(function() { alert('Error de conexión al liquidar.'); });
+          });
+          actions.appendChild(btn);
+        });
+        var voidBtn = document.createElement('button');
+        voidBtn.type = 'button';
+        voidBtn.className = 'secondary';
+        voidBtn.textContent = 'Anular (reembolsar)';
+        voidBtn.addEventListener('click', function() {
+          if (!confirm('¿Anular ' + ev.homeTeam + ' vs ' + ev.awayTeam +
+              '? Se reembolsa el monto íntegro de todas las apuestas.')) return;
+          spApi('/api/admin/deportes/void', { eventId: ev.id }).then(function(data) {
+            if (data.error) { alert(data.error); return; }
+            alert('Evento anulado. Reembolsado $' + data.refunded + ' en ' + data.refundedBets + ' apuesta(s).');
+            loadSports();
+            loadPanel();
+          }).catch(function() { alert('Error de conexión al anular.'); });
+        });
+        actions.appendChild(voidBtn);
+        box.appendChild(actions);
+      }
+
+      el.sportsList.appendChild(box);
+    });
+  }
+
+  function loadSports() {
+    spApi('/api/admin/deportes/events').then(function(data) {
+      if (data.error) return;
+      el.sportsCreatePanel.style.display = '';
+      el.sportsListPanel.style.display = '';
+      renderSportsEvents(data.events || []);
+      spRefreshPreview();
+    }).catch(function() {});
+  }
+
+  [el.spSport, el.spHome, el.spAway, el.spOddHome, el.spOddDraw, el.spOddAway, el.spMargin]
+    .forEach(function(input) {
+      input.addEventListener('input', spRefreshPreview);
+      input.addEventListener('change', spRefreshPreview);
+    });
+
+  el.spCreateBtn.addEventListener('click', function() {
+    el.spCreateMsg.textContent = '';
+    var startsAt = el.spStartsAt.value ? new Date(el.spStartsAt.value).toISOString() : '';
+    var odds = {
+      home: parseFloat(el.spOddHome.value),
+      away: parseFloat(el.spOddAway.value)
+    };
+    if (el.spSport.value === 'futbol') odds.draw = parseFloat(el.spOddDraw.value);
+    spApi('/api/admin/deportes/create', {
+      sport: el.spSport.value,
+      homeTeam: el.spHome.value.trim(),
+      awayTeam: el.spAway.value.trim(),
+      startsAt: startsAt,
+      odds: odds,
+      seedLiquidity: parseFloat(el.spLiquidity.value),
+      margin: (parseFloat(el.spMargin.value) || 0) / 100,
+      maxBet: parseInt(el.spMaxBet.value, 10)
+    }).then(function(data) {
+      if (data.error) { el.spCreateMsg.textContent = data.error; return; }
+      el.spCreateMsg.textContent = 'Evento creado: ' + data.event.homeTeam + ' vs ' + data.event.awayTeam + '.';
+      el.spHome.value = '';
+      el.spAway.value = '';
+      el.spOddHome.value = '';
+      el.spOddDraw.value = '';
+      el.spOddAway.value = '';
+      spRefreshPreview();
+      loadSports();
+    }).catch(function() { el.spCreateMsg.textContent = 'Error de conexión al crear el evento.'; });
+  });
 
   el.loadBtn.addEventListener('click', loadPanel);
   el.logoutBtn.addEventListener('click', logoutPanel);

@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<title>Apuestas deportivas — Casino por pinche gusto</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<link rel="stylesheet" href="style.css">
+<style>
+.event{background:#141414;border:2px solid var(--line);border-radius:10px;padding:12px;margin-bottom:12px}
+.event.closed{opacity:.65}
+.event-head{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:2px}
+.event-teams{font-weight:700;font-size:16px;color:var(--cream)}
+.event-meta{font-size:11px;color:var(--gold-dim);margin-bottom:10px}
+.sport-badge{display:inline-block;font-size:10px;font-weight:700;letter-spacing:.5px;text-transform:uppercase;color:var(--gold);border:1px solid var(--gold-dim);border-radius:999px;padding:2px 8px;flex:none}
+.odds{display:flex;gap:8px}
+.odd-btn{flex:1;background:rgba(0,0,0,.4);border:2px solid var(--line);color:var(--cream);border-radius:8px;padding:9px 4px;cursor:pointer;text-align:center}
+.odd-btn .lbl{display:block;font-size:11px;color:var(--gold-dim);margin-bottom:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.odd-btn .val{display:block;font-size:17px;font-weight:800;color:var(--gold)}
+.odd-btn.sel{border-color:var(--gold);background:#1d1810}
+.odd-btn:disabled{opacity:.45;cursor:default}
+.bet-row{display:flex;gap:8px;margin-top:10px;align-items:center}
+.bet-row input{flex:1}
+.payout{font-size:13px;color:var(--gold);font-weight:700;white-space:nowrap}
+.closed-tag{font-size:11px;font-weight:700;color:#e08585;text-transform:uppercase;letter-spacing:.5px}
+.my-bets{margin-top:16px}
+.my-bet{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-top:1px solid rgba(255,255,255,.08);font-size:12px}
+.my-bet .meta{color:var(--gold-dim);font-size:11px}
+.st-pending{color:var(--gold);font-weight:700}
+.st-won{color:#7fd88f;font-weight:700}
+.st-lost{color:#e08585;font-weight:700}
+.st-refunded{color:#94a3b8;font-weight:700}
+.section-title{font-size:12px;font-weight:700;color:var(--gold);margin-bottom:8px;text-transform:uppercase;letter-spacing:.5px}
+.empty{font-size:13px;color:var(--gold-dim);text-align:center;padding:14px 0}
+</style>
+</head>
+<body>
+<div class="table black">
+  <div class="brand">CASINO POR PINCHE GUSTO</div>
+  <div class="brand-sub">APUESTAS DEPORTIVAS</div>
+  <div class="hud">
+    <div>Jugador<br><b id="name">—</b></div>
+    <div style="text-align:right">Saldo<br><b id="balance">—</b></div>
+  </div>
+
+  <div class="msg" id="msg">Elige un resultado y apuesta. Los momios se mueven con las apuestas.</div>
+  <div class="error" id="err"></div>
+
+  <div id="events"></div>
+
+  <div class="my-bets">
+    <div class="section-title">Mis apuestas deportivas</div>
+    <div id="myBets"></div>
+  </div>
+
+  <a class="lobby-link" href="index.html">← Volver a la mesa principal</a>
+</div>
+
+<script>
+var webToken = localStorage.getItem('casino_token') || '';
+var initData = '';
+
+try {
+  if (window.Telegram && window.Telegram.WebApp) {
+    window.Telegram.WebApp.ready();
+    window.Telegram.WebApp.expand();
+    initData = window.Telegram.WebApp.initData || '';
+  }
+} catch (e) {}
+
+if (!initData) {
+  initData = sessionStorage.getItem('cmng_initData') || '';
+} else {
+  sessionStorage.setItem('cmng_initData', initData);
+}
+
+if (!webToken && !initData) {
+  window.location.href = '/login.html';
+}
+
+var $ = function(i){ return document.getElementById(i); };
+var S = null, offset = 0;
+// Selección por evento: { eventId: { outcome, amount } } para no perderla
+// cuando la lista se refresca sola cada pocos segundos.
+var selections = {};
+
+function api(path, body){
+  var headers = { 'Content-Type': 'application/json' };
+  if (webToken) headers['Authorization'] = 'Bearer ' + webToken;
+  var payload = Object.assign({ initData: initData, token: webToken }, body || {});
+  return fetch(path, {
+    method: 'POST',
+    headers: headers,
+    body: JSON.stringify(payload)
+  }).then(function(r){
+    if (r.status === 401 && !initData) {
+      localStorage.removeItem('casino_token');
+      localStorage.removeItem('casino_user');
+      window.location.href = '/login.html';
+      return { error: 'Sesión expirada.' };
+    }
+    return r.json();
+  });
+}
+function money(n){ return '$' + Math.round(n); }
+function say(t,c){ $('msg').textContent=t; $('msg').className='msg'+(c?' '+c:''); }
+
+function outcomeLabel(ev, outcome){
+  if (outcome === 'home') return ev.homeTeam;
+  if (outcome === 'away') return ev.awayTeam;
+  return 'Empate';
+}
+function formatStart(iso){
+  var d = new Date(iso);
+  return d.toLocaleString('es-MX', { weekday:'short', day:'numeric', month:'short', hour:'numeric', minute:'2-digit' });
+}
+
+function renderEvents(){
+  var box = $('events');
+  box.innerHTML = '';
+  if (!S.events.length) {
+    box.innerHTML = '<div class="empty">No hay eventos activos por ahora. Vuelve más tarde.</div>';
+    return;
+  }
+  var now = Date.now() + offset;
+  S.events.forEach(function(ev){
+    var closed = ev.closed || now >= Date.parse(ev.startsAt);
+    var sel = selections[ev.id] || {};
+
+    var card = document.createElement('div');
+    card.className = 'event' + (closed ? ' closed' : '');
+
+    var head = document.createElement('div');
+    head.className = 'event-head';
+    var teams = document.createElement('div');
+    teams.className = 'event-teams';
+    teams.textContent = ev.homeTeam + ' vs ' + ev.awayTeam;
+    var badge = document.createElement('span');
+    badge.className = 'sport-badge';
+    badge.textContent = ev.sportLabel;
+    head.appendChild(teams);
+    head.appendChild(badge);
+    card.appendChild(head);
+
+    var meta = document.createElement('div');
+    meta.className = 'event-meta';
+    meta.textContent = formatStart(ev.startsAt) + ' · apuesta máxima ' + money(ev.maxBet);
+    if (closed) {
+      var tag = document.createElement('span');
+      tag.className = 'closed-tag';
+      tag.textContent = ' · apuestas cerradas';
+      meta.appendChild(tag);
+    }
+    card.appendChild(meta);
+
+    var oddsRow = document.createElement('div');
+    oddsRow.className = 'odds';
+    ev.outcomes.forEach(function(outcome){
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'odd-btn' + (sel.outcome === outcome ? ' sel' : '');
+      btn.disabled = closed;
+      var lbl = document.createElement('span');
+      lbl.className = 'lbl';
+      lbl.textContent = outcomeLabel(ev, outcome);
+      var val = document.createElement('span');
+      val.className = 'val';
+      val.textContent = 'x' + Number(ev.odds[outcome]).toFixed(2);
+      btn.appendChild(lbl);
+      btn.appendChild(val);
+      btn.addEventListener('click', function(){
+        selections[ev.id] = { outcome: outcome, amount: (selections[ev.id] || {}).amount || '' };
+        renderEvents();
+      });
+      oddsRow.appendChild(btn);
+    });
+    card.appendChild(oddsRow);
+
+    if (!closed) {
+      var row = document.createElement('div');
+      row.className = 'bet-row';
+      var input = document.createElement('input');
+      input.type = 'number';
+      input.min = '1';
+      input.placeholder = 'Monto';
+      input.value = sel.amount || '';
+      var payout = document.createElement('span');
+      payout.className = 'payout';
+      var betBtn = document.createElement('button');
+      betBtn.type = 'button';
+      betBtn.textContent = 'Apostar';
+
+      function refreshPayout(){
+        var amount = parseInt(input.value, 10);
+        var cur = selections[ev.id] || {};
+        cur.amount = input.value;
+        selections[ev.id] = cur;
+        if (cur.outcome && amount > 0) {
+          payout.textContent = 'ganas ' + money(amount * ev.odds[cur.outcome]);
+        } else {
+          payout.textContent = '';
+        }
+      }
+      input.addEventListener('input', refreshPayout);
+      refreshPayout();
+
+      betBtn.addEventListener('click', function(){
+        $('err').textContent = '';
+        var cur = selections[ev.id] || {};
+        if (!cur.outcome) { $('err').textContent = 'Elige un resultado.'; return; }
+        var amount = parseInt(input.value, 10);
+        if (!amount || amount <= 0) { $('err').textContent = 'Ingresa un monto válido.'; return; }
+        betBtn.disabled = true;
+        api('/api/deportes/bet', { eventId: ev.id, outcome: cur.outcome, amount: amount }).then(function(d){
+          betBtn.disabled = false;
+          if (!d) return;
+          if (d.error) { $('err').textContent = d.error; poll(); return; }
+          say('Apuesta puesta: ' + money(d.bet.amount) + ' a ' + outcomeLabel(ev, d.bet.outcome) +
+              ' x' + Number(d.bet.lockedOdd).toFixed(2) + '. Si ganas cobras ' + money(d.bet.potentialPayout) + '.', 'win');
+          delete selections[ev.id];
+          poll();
+        }).catch(function(){ betBtn.disabled = false; $('err').textContent = 'Error de conexión.'; });
+      });
+
+      row.appendChild(input);
+      row.appendChild(payout);
+      row.appendChild(betBtn);
+      card.appendChild(row);
+    }
+
+    box.appendChild(card);
+  });
+}
+
+function renderMyBets(){
+  var box = $('myBets');
+  box.innerHTML = '';
+  if (!S.myBets.length) {
+    box.innerHTML = '<div class="empty">Todavía no tienes apuestas deportivas.</div>';
+    return;
+  }
+  var statusText = { pending: 'Pendiente', won: 'Ganada', lost: 'Perdida', refunded: 'Reembolsada' };
+  S.myBets.forEach(function(b){
+    var row = document.createElement('div');
+    row.className = 'my-bet';
+    var left = document.createElement('div');
+    var title = document.createElement('b');
+    title.textContent = b.homeTeam + ' vs ' + b.awayTeam;
+    var meta = document.createElement('div');
+    meta.className = 'meta';
+    var pick = b.outcome === 'home' ? b.homeTeam : (b.outcome === 'away' ? b.awayTeam : 'Empate');
+    meta.textContent = money(b.amount) + ' a ' + pick + ' x' + Number(b.lockedOdd).toFixed(2) +
+      ' · ' + formatStart(b.startsAt);
+    left.appendChild(title);
+    left.appendChild(meta);
+    var right = document.createElement('div');
+    right.style.textAlign = 'right';
+    var st = document.createElement('div');
+    st.className = 'st-' + b.status;
+    st.textContent = statusText[b.status] || b.status;
+    var amt = document.createElement('div');
+    amt.className = 'meta';
+    if (b.status === 'pending') amt.textContent = 'cobras ' + money(b.potentialPayout);
+    else if (b.status === 'won') amt.textContent = '+' + money(b.potentialPayout);
+    else if (b.status === 'refunded') amt.textContent = '+' + money(b.amount);
+    else amt.textContent = '-' + money(b.amount);
+    right.appendChild(st);
+    right.appendChild(amt);
+    row.appendChild(left);
+    row.appendChild(right);
+    box.appendChild(row);
+  });
+}
+
+function render(){
+  $('balance').textContent = money(S.balance);
+  renderEvents();
+  renderMyBets();
+}
+
+function poll(){
+  api('/api/deportes/events').then(function(d){
+    if (!d || d.error) { if (d && d.error) $('err').textContent = d.error; return; }
+    S = d;
+    offset = d.serverNow - Date.now();
+    render();
+  }).catch(function(){});
+}
+
+api('/api/me').then(function(d){ if (d && !d.error) $('name').textContent = d.name; });
+poll();
+setInterval(poll, 5000);
+</script>
+</body>
+</html>
