@@ -1,20 +1,26 @@
-# Casino de Cartel Mexicano Nueva Generación — Telegram Mini App
+# Casino por pinche gusto — Web / Telegram Mini App
 
-Esto es tu casino corriendo dentro de Telegram: blackjack y ruleta con
-saldos reales guardados en una base de datos, ligados a la cuenta de
-Telegram de cada apostador (nadie puede hacer trampa editando su
+Esto es tu casino corriendo en la web y dentro de Telegram: blackjack,
+ruleta, video póker, minas, hilo, carreras de caballos y póker
+multijugador, con saldos reales guardados en una base de datos, ligados
+a la cuenta de cada apostador (nadie puede hacer trampa editando su
 celular, porque todo el juego corre en el servidor).
 
 ## Qué incluye
 
 - `server.js` — el servidor (verifica que cada jugador es quien dice
-  ser en Telegram, guarda saldos, corre la lógica de blackjack y ruleta).
+  ser en Telegram o con su sesión web, guarda saldos, corre la lógica
+  de todos los juegos).
 - `public/index.html` — la mesa principal (lobby).
-- `public/blackjack.html` y `public/roulette.html` — los juegos.
+- `public/blackjack.html`, `public/roulette.html`,
+  `public/videopoker.html`, `public/minas.html`, `public/hilo.html`,
+  `public/carreras.html` y `public/poker-multi.html` — los juegos.
 - `public/admin.html` — tu panel de dealer para recargar saldo a
   cualquier jugador.
-- `casino.db` — se crea solo la primera vez que corres el servidor
-  (ahí viven todos los saldos).
+- `db.js` — acceso a la base de datos. En producción usa Turso
+  (`TURSO_DATABASE_URL` y `TURSO_AUTH_TOKEN`); sin esas variables usa
+  el archivo local `local.db`, que se borra en cada redeploy o reinicio
+  en Render, así que no lo uses como base real.
 
 ## Paso 1 — Crear tu bot en Telegram
 
@@ -36,6 +42,16 @@ Necesitas un lugar donde este código corra 24/7 con una URL **https**
    - `BOT_TOKEN` = el token que te dio BotFather
    - `ADMIN_SECRET` = una clave que tú inventes, solo tú la vas a usar
      para entrar a `admin.html`
+   - `JWT_SECRET` = **obligatorio**: una clave aleatoria y larga con la
+     que se firman las sesiones de los jugadores. **Sin esta variable
+     el servidor no arranca.** No uses el mismo valor en ningún otro
+     lado y no lo subas al repo.
+   - `STAFF_SECRET_1` y `STAFF_SECRET_2` = claves de los
+     colaboradores (opcionales).
+   - `TURSO_DATABASE_URL` y `TURSO_AUTH_TOKEN` = conexión a la base
+     de datos Turso. Sin ellas los saldos viven en un archivo local
+     que se borra en cada redeploy.
+   Consulta `.env.example` para ver todas las variables.
 4. El comando de arranque es `npm install && npm start`.
 5. Cuando termine el despliegue, te van a dar una URL como
    `https://tu-casino.onrender.com`.

@@ -1,9 +1,16 @@
 const { createClient } = require("@libsql/client");
 
+const usingTurso = Boolean(process.env.TURSO_DATABASE_URL);
 const db = createClient({
   url: process.env.TURSO_DATABASE_URL || "file:local.db",
   authToken: process.env.TURSO_AUTH_TOKEN,
 });
+
+if (!usingTurso) {
+  console.warn(
+    "⚠️  ADVERTENCIA: TURSO_DATABASE_URL no está configurada. Los saldos se guardan en el archivo local 'local.db', que se BORRA en cada redeploy o reinicio en Render. Configura TURSO_DATABASE_URL y TURSO_AUTH_TOKEN en el dashboard de Render para que los saldos sobrevivan a los despliegues."
+  );
+}
 
 // Inicializar tablas en la nube
 async function initDb() {
@@ -36,6 +43,28 @@ async function initDb() {
         WHERE username IS NOT NULL
       `);
     } catch (e) {}
+
+    // Evita correos duplicados en registros web (ignora nulos)
+    try {
+      await db.execute(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower
+        ON users (LOWER(email))
+        WHERE email IS NOT NULL
+      `);
+    } catch (e) {}
+
+    // Sesiones de juego con apuesta ya cobrada. Si el servidor se reinicia
+    // a media partida, al arrancar se reembolsa la apuesta (ver
+    // refundInterruptedSessions). Una fila por usuario y juego.
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS game_sessions (
+        telegram_id INTEGER NOT NULL,
+        game TEXT NOT NULL,
+        bet INTEGER NOT NULL,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (telegram_id, game)
+      );
+    `);
 
     await db.execute(`
       CREATE TABLE IF NOT EXISTS movements (
@@ -92,13 +121,14 @@ async function initDb() {
       );
     `);
 
-    console.log("Tablas inicializadas correctamente en Turso.");
+    console.log(
+      "Tablas inicializadas correctamente en " + (usingTurso ? "Turso." : "la base local (file:local.db).")
+    );
   } catch (error) {
     console.error("Error al inicializar la base de datos:", error);
+    throw error;
   }
 }
-
-initDb();
 
 async function getOrCreateUser(telegramId, username, firstName) {
   const res = await db.execute({
@@ -149,6 +179,16 @@ async function getUserByUsername(username) {
   return res.rows[0] || null;
 }
 
+async function getUserByEmail(email) {
+  const clean = String(email || "").trim().toLowerCase();
+  if (!clean) return null;
+  const res = await db.execute({
+    sql: "SELECT * FROM users WHERE LOWER(email) = ? LIMIT 1",
+    args: [clean],
+  });
+  return res.rows[0] || null;
+}
+
 async function createWebUser({ username, passwordHash, email, firstName }) {
   const cleanUsername = String(username || "").trim().toLowerCase();
   const cleanEmail = email ? String(email).trim().toLowerCase() : null;
@@ -178,29 +218,42 @@ async function listUsers() {
   return res.rows;
 }
 
+// Movimiento de saldo ATÓMICO: el UPDATE condicional comprueba el saldo
+// suficiente dentro de la propia sentencia, así que dos apuestas
+// concurrentes no pueden gastar de más. Si el UPDATE no afecta a ninguna
+// fila, se distingue entre "usuario no existe" y "saldo insuficiente".
 async function applyDelta(telegramId, delta, game, detail) {
-  const userRes = await db.execute({
-    sql: "SELECT * FROM users WHERE telegram_id = ?",
+  const numericDelta = Number(delta) || 0;
+
+  const updateRes = await db.execute({
+    sql: "UPDATE users SET balance = balance + ? WHERE telegram_id = ? AND balance + ? >= 0",
+    args: [numericDelta, telegramId, numericDelta],
+  });
+
+  if (!updateRes.rowsAffected) {
+    const userRes = await db.execute({
+      sql: "SELECT telegram_id FROM users WHERE telegram_id = ?",
+      args: [telegramId],
+    });
+    if (!userRes.rows[0]) throw new Error("Usuario no existe");
+    throw new Error("Saldo insuficiente");
+  }
+
+  const balanceRes = await db.execute({
+    sql: "SELECT balance FROM users WHERE telegram_id = ?",
     args: [telegramId],
   });
-  const user = userRes.rows[0];
-  if (!user) throw new Error("Usuario no existe");
+  const newBalance = Number(balanceRes.rows[0].balance) || 0;
 
-  const currentBalance = Number(user.balance) || 0;
-  const numericDelta = Number(delta) || 0;
-  const newBalance = currentBalance + numericDelta;
-
-  if (newBalance < 0) throw new Error("Saldo insuficiente");
-
-  await db.execute({
-    sql: "UPDATE users SET balance = ? WHERE telegram_id = ?",
-    args: [newBalance, telegramId],
-  });
-
-  await db.execute({
-    sql: "INSERT INTO movements (telegram_id, game, detail, delta, balance_after) VALUES (?, ?, ?, ?, ?)",
-    args: [telegramId, game, detail || "", numericDelta, newBalance],
-  });
+  // El historial es solo un registro: si falla, el saldo ya quedó correcto.
+  try {
+    await db.execute({
+      sql: "INSERT INTO movements (telegram_id, game, detail, delta, balance_after) VALUES (?, ?, ?, ?, ?)",
+      args: [telegramId, game, detail || "", numericDelta, newBalance],
+    });
+  } catch (e) {
+    console.error("No se pudo registrar el movimiento en el historial:", e);
+  }
 
   return newBalance;
 }
@@ -224,38 +277,47 @@ async function getStaffWallets() {
 }
 
 async function adjustStaffWallet({ staffKey, staffName, actionType, targetUserId, amount, detail }) {
-  const wallets = await getStaffWallets();
-  const wallet = wallets[staffKey];
-  if (!wallet) throw new Error("Colaborador no encontrado");
-
-  const currentBalance = Number(wallet.balance) || 0;
   const numericAmount = Number(amount) || 0;
-  const nextBalance = currentBalance + numericAmount;
 
-  if (nextBalance < 0) {
+  // UPDATE condicional atómico: el saldo nunca baja de cero aunque dos
+  // ajustes lleguen al mismo tiempo.
+  const updateRes = await db.execute({
+    sql: "UPDATE staff_wallets SET balance = balance + ?, updated_at = datetime('now') WHERE staff_key = ? AND balance + ? >= 0",
+    args: [numericAmount, staffKey, numericAmount],
+  });
+
+  if (!updateRes.rowsAffected) {
+    const wallets = await getStaffWallets();
+    if (!wallets[staffKey]) throw new Error("Colaborador no encontrado");
     throw new Error("Saldo operativo insuficiente en el colaborador");
   }
 
-  await db.execute({
-    sql: "UPDATE staff_wallets SET balance = ?, updated_at = datetime('now') WHERE staff_key = ?",
-    args: [nextBalance, staffKey],
+  const balanceRes = await db.execute({
+    sql: "SELECT balance FROM staff_wallets WHERE staff_key = ?",
+    args: [staffKey],
   });
+  const nextBalance = Number(balanceRes.rows[0].balance) || 0;
 
-  await db.execute({
-    sql: `
-      INSERT INTO staff_movements (staff_key, staff_name, action_type, target_user_id, amount, balance_after, detail)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `,
-    args: [
-      staffKey,
-      staffName || wallet.label,
-      actionType || "ajuste",
-      targetUserId || null,
-      numericAmount,
-      nextBalance,
-      detail || "",
-    ],
-  });
+  // El historial es solo un registro: si falla, el saldo ya quedó correcto.
+  try {
+    await db.execute({
+      sql: `
+        INSERT INTO staff_movements (staff_key, staff_name, action_type, target_user_id, amount, balance_after, detail)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `,
+      args: [
+        staffKey,
+        staffName || "Colaborador",
+        actionType || "ajuste",
+        targetUserId || null,
+        numericAmount,
+        nextBalance,
+        detail || "",
+      ],
+    });
+  } catch (e) {
+    console.error("No se pudo registrar el movimiento de colaborador:", e);
+  }
 
   return { balance: nextBalance };
 }
@@ -305,10 +367,59 @@ async function listStaffMovements(staffKey, limit = 50) {
   return res.rows;
 }
 
+// ---------- Sesiones de juego con apuesta cobrada ----------
+// Se crea una fila cuando se descuenta la apuesta y se borra cuando la
+// partida se resuelve. Si el servidor se reinicia a media partida, al
+// arrancar se reembolsa la apuesta (refundInterruptedSessions).
+async function saveGameSession(telegramId, game, bet) {
+  await db.execute({
+    sql: `INSERT INTO game_sessions (telegram_id, game, bet)
+          VALUES (?, ?, ?)
+          ON CONFLICT(telegram_id, game) DO UPDATE SET bet = excluded.bet, created_at = datetime('now')`,
+    args: [telegramId, game, Number(bet) || 0],
+  });
+}
+
+async function updateGameSession(telegramId, game, bet) {
+  await saveGameSession(telegramId, game, bet);
+}
+
+async function deleteGameSession(telegramId, game) {
+  await db.execute({
+    sql: "DELETE FROM game_sessions WHERE telegram_id = ? AND game = ?",
+    args: [telegramId, game],
+  });
+}
+
+// Reembolsa todas las apuestas de partidas que quedaron sin liquidar
+// (por ejemplo, por un reinicio o redeploy del servidor).
+async function refundInterruptedSessions() {
+  try {
+    const res = await db.execute("SELECT * FROM game_sessions");
+    for (var i = 0; i < res.rows.length; i++) {
+      var s = res.rows[i];
+      try {
+        await applyDelta(s.telegram_id, Number(s.bet), s.game, "Reembolso: partida interrumpida por reinicio del servidor");
+        console.log("Reembolsada apuesta interrumpida de $" + s.bet + " (" + s.game + ") al jugador " + s.telegram_id);
+      } catch (e) {
+        console.error("No se pudo reembolsar la sesión interrumpida:", s, e);
+      }
+      await db.execute({
+        sql: "DELETE FROM game_sessions WHERE telegram_id = ? AND game = ?",
+        args: [s.telegram_id, s.game],
+      });
+    }
+  } catch (e) {
+    console.error("Error al reembolsar sesiones interrumpidas:", e);
+  }
+}
+
 module.exports = {
+  initDb,
   getOrCreateUser,
   getUser,
   getUserByUsername,
+  getUserByEmail,
   createWebUser,
   listUsers,
   applyDelta,
@@ -316,5 +427,9 @@ module.exports = {
   adjustStaffWallet,
   logAdminMovement,
   listStaffMovements,
+  saveGameSession,
+  updateGameSession,
+  deleteGameSession,
+  refundInterruptedSessions,
   db,
 };

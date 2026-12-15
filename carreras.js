@@ -2,20 +2,36 @@
 // Ciclo: apuestas (20 s) -> carrera (20 s) -> resultados (6 s) -> nueva ronda.
 const { db, applyDelta, getUser } = require('./db');
 
-const RTP = 0.90; // 10% de ventaja para la casa[cite: 5]
+const RTP = 0.90; // 10% de ventaja para la casa
 const BET_MS = Number(process.env.RACE_BET_MS) || 20000;
 const RACE_MS = Number(process.env.RACE_RACE_MS) || 20000;
 const LEAD_MS = Number(process.env.RACE_LEAD_MS) || 2000;   // cuenta regresiva antes de arrancar
 const RESULT_MS = Number(process.env.RACE_RESULT_MS) || 6000;
 
-const HORSES = [
-  { n: 1, name: 'Cartel',      color: '#c0392b', odds: 2.0,  p: 0.40 },
-  { n: 2, name: 'Aztek',       color: '#2471a3', odds: 3.1,  p: 0.26 },
-  { n: 3, name: 'Melon',       color: '#27ae60', odds: 4.0,  p: 0.20 },
-  { n: 4, name: 'Melambes',    color: '#d4ac0d', odds: 5.0,  p: 0.16 },
-  { n: 5, name: 'Mezcal',      color: '#8e44ad', odds: 6.5,  p: 0.12 },
-  { n: 6, name: 'Tu chiquito', color: '#e67e22', odds: 10.0, p: 0.08 }
+// Pesos relativos de victoria. Las probabilidades reales son p = peso /
+// suma(pesos) y SIEMPRE suman 1.00 (antes sumaban 1.22, así que el retorno
+// real era ~65% en vez del 90% documentado). Las cuotas se derivan de la
+// probabilidad y del RTP: cuota = RTP / p, de modo que cada caballo
+// devuelve en promedio el 90% de lo apostado.
+const HORSE_DEFS = [
+  { n: 1, name: 'Cartel',      color: '#c0392b', w: 0.40 },
+  { n: 2, name: 'Aztek',       color: '#2471a3', w: 0.26 },
+  { n: 3, name: 'Melon',       color: '#27ae60', w: 0.20 },
+  { n: 4, name: 'Melambes',    color: '#d4ac0d', w: 0.16 },
+  { n: 5, name: 'Mezcal',      color: '#8e44ad', w: 0.12 },
+  { n: 6, name: 'Tu chiquito', color: '#e67e22', w: 0.08 }
 ];
+const TOTAL_W = HORSE_DEFS.reduce(function (s, h) { return s + h.w; }, 0);
+const HORSES = HORSE_DEFS.map(function (h) {
+  var p = h.w / TOTAL_W;
+  return {
+    n: h.n,
+    name: h.name,
+    color: h.color,
+    p: Math.round(p * 10000) / 10000,
+    odds: Math.round((RTP / p) * 100) / 100
+  };
+});
 
 let roundCounter = 1;
 let round = {  
@@ -207,16 +223,27 @@ async function placeBet(userId, name, horse, amount) {
   if (!Number.isInteger(parsedAmount) || parsedAmount <= 0) return { error: 'Monto inválido.' };
   
   var balance;
-  try { 
-    balance = await applyDelta(userId, -parsedAmount, 'carreras', 'Apuesta carrera #' + round.id + ' al caballo ' + parsedHorse); 
+  try {
+    balance = await applyDelta(userId, -parsedAmount, 'carreras', 'Apuesta carrera #' + round.id + ' al caballo ' + parsedHorse);
     balance = Number(balance) || 0;
-  } catch (e) { 
-    return { error: e.message === 'Saldo insuficiente' ? 'Saldo insuficiente.' : 'No se pudo apostar.' }; 
+  } catch (e) {
+    return { error: e.message === 'Saldo insuficiente' ? 'Saldo insuficiente.' : 'No se pudo apostar.' };
   }
-  await db.execute({
-    sql: 'INSERT INTO race_bets (round_id, telegram_id, name, horse, amount) VALUES (?, ?, ?, ?, ?)',
-    args: [round.id, userId, name, parsedHorse, parsedAmount]
-  });
+  try {
+    await db.execute({
+      sql: 'INSERT INTO race_bets (round_id, telegram_id, name, horse, amount) VALUES (?, ?, ?, ?, ?)',
+      args: [round.id, userId, name, parsedHorse, parsedAmount]
+    });
+  } catch (e) {
+    // La apuesta se descontó pero no quedó registrada: se reembolsa para
+    // no perder el dinero del jugador.
+    try {
+      await applyDelta(userId, parsedAmount, 'carreras', 'Reembolso: error al registrar apuesta #' + round.id);
+    } catch (refundErr) {
+      console.error('ERROR: no se pudo reembolsar la apuesta no registrada del jugador ' + userId + ':', refundErr);
+    }
+    return { error: 'No se pudo registrar la apuesta. Se reembolsó el monto.' };
+  }
   return { balance: balance };
 }
 
