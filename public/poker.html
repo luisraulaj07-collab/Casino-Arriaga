@@ -197,7 +197,7 @@
         }
 
         try {
-          const res = await fetch('/api/poker/deal', {
+          const res = await fetch('/api/videopoker/deal', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ initData, bet })
@@ -222,17 +222,15 @@
         }
 
       } else if (gameState === 'hold_selection') {
-        // Recopilar índices retenidos
-        const heldIndexes = [];
-        heldCards.forEach((held, idx) => {
-          if (held) heldIndexes.push(idx);
-        });
+        // Recopilar cartas retenidas (el servidor espera un arreglo de 5
+        // booleanos: holds[i] = true si se retiene la carta i).
+        const bet = parseInt(document.getElementById('betInput').value, 10);
 
         try {
-          const res = await fetch('/api/poker/draw', {
+          const res = await fetch('/api/videopoker/draw', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ initData, heldIndexes })
+            body: JSON.stringify({ initData, holds: heldCards })
           });
           const data = await res.json();
           if (data.error) {
@@ -244,10 +242,15 @@
           document.getElementById('balance').innerText = data.balance;
           renderCards(true); // Mostrar sin selección de retención
 
+          // data.delta es la ganancia NETA (premio - apuesta).
+          const net = data.delta;
           let msg = '';
-          if (data.winnings > 0) {
-            msg = `¡Ganaste ${data.winnings} fichas con ${data.resultType.toUpperCase()}!`;
+          if (net > 0) {
+            msg = `¡Ganaste ${net} fichas con ${data.result.toUpperCase()}!`;
             document.getElementById('message').style.color = '#4ade80';
+          } else if (net === 0) {
+            msg = `Recuperaste tu apuesta con ${data.result.toUpperCase()}.`;
+            document.getElementById('message').style.color = '#eab308';
           } else {
             msg = 'No hubo premio esta vez. ¡Inténtalo de nuevo!';
             document.getElementById('message').style.color = '#f87171';

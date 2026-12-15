@@ -7,18 +7,23 @@ const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const db = require('./db');
 const {
+  initDb,
   getOrCreateUser,
   getUser,
   getUserByUsername,
+  getUserByEmail,
   createWebUser,
   listUsers,
   applyDelta,
   getStaffWallets,
   adjustStaffWallet,
   logAdminMovement,
-  listStaffMovements
+  listStaffMovements,
+  saveGameSession,
+  updateGameSession,
+  deleteGameSession,
+  refundInterruptedSessions
 } = db;
-const getUserByEmail = typeof db.getUserByEmail === 'function' ? db.getUserByEmail : null;
 const { verifyInitData } = require('./telegramAuth');
 const pokerLogic = require('./pokerLogic');
 const minasLogic = require('./minas');
@@ -29,7 +34,16 @@ const BOT_TOKEN = process.env.BOT_TOKEN || '';
 const ADMIN_SECRET = process.env.ADMIN_SECRET || '';
 const STAFF_SECRET_1 = process.env.STAFF_SECRET_1 || '';
 const STAFF_SECRET_2 = process.env.STAFF_SECRET_2 || '';
-const JWT_SECRET = process.env.JWT_SECRET || 'clave_temporal_cambiar_en_render';
+// JWT_SECRET es OBLIGATORIO: sin él el servidor no arranca. Nunca debe
+// tener un valor por defecto en el código: el repo es público y cualquiera
+// podría firmar tokens válidos con ese valor y hacerse pasar por cualquier
+// jugador. Configúralo en Render (Environment -> JWT_SECRET) con un valor
+// aleatorio y largo antes de desplegar.
+const JWT_SECRET = process.env.JWT_SECRET;
+if (!JWT_SECRET) {
+  console.error('ERROR FATAL: falta la variable de entorno JWT_SECRET. El servidor no puede arrancar sin ella: sin secreto, cualquiera podría falsificar sesiones de jugadores. Configura JWT_SECRET en Render con un valor aleatorio y largo.');
+  process.exit(1);
+}
 const PORT = process.env.PORT || 3000;
 
 const app = express();
@@ -38,6 +52,57 @@ const io = new Server(server);
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
+
+// ---------- Límite de intentos (anti fuerza bruta) ----------
+// Limitador sencillo en memoria: pasado el máximo de intentos en la
+// ventana, la clave queda bloqueada un rato. Sin esto, la contraseña de
+// 4 caracteres y los secretos de admin/colaborador se pueden probar sin
+// límite.
+function createRateLimiter(windowMs, maxAttempts, blockMs) {
+  var store = new Map();
+  function prune(now) {
+    if (store.size < 5000) return;
+    store.forEach(function (entry, key) {
+      if (now - entry.windowStart > windowMs && now > entry.blockedUntil) store.delete(key);
+    });
+  }
+  function entryFor(key, now) {
+    var entry = store.get(key);
+    if (!entry || now - entry.windowStart > windowMs) {
+      entry = { count: 0, windowStart: now, blockedUntil: 0 };
+      store.set(key, entry);
+    }
+    return entry;
+  }
+  return {
+    // ¿Está la clave bloqueada ahora mismo? No cuenta como intento.
+    isBlocked: function (key) {
+      var now = Date.now();
+      prune(now);
+      var entry = store.get(key);
+      return Boolean(entry && entry.blockedUntil && now < entry.blockedUntil);
+    },
+    // Registra un intento FALLIDO. Solo los fallos cuentan: los usos
+    // legítimos nunca bloquean.
+    recordFailure: function (key) {
+      var now = Date.now();
+      var entry = entryFor(key, now);
+      entry.count++;
+      if (entry.count >= maxAttempts) {
+        entry.blockedUntil = now + blockMs;
+      }
+    },
+    // Un éxito borra el historial de fallos de la clave.
+    reset: function (key) {
+      store.delete(key);
+    }
+  };
+}
+
+// Login web: 10 intentos cada 10 minutos por usuario+IP, bloqueo de 15 min.
+var loginLimiter = createRateLimiter(10 * 60 * 1000, 10, 15 * 60 * 1000);
+// Panel admin/colaboradores: 20 intentos cada 10 minutos por IP, bloqueo de 15 min.
+var staffLimiter = createRateLimiter(10 * 60 * 1000, 20, 15 * 60 * 1000);
 
 app.get('/', function (req, res) {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
@@ -81,11 +146,9 @@ app.post('/api/auth/register', async function (req, res) {
       return res.status(400).json({ error: 'Ese nombre de usuario ya está registrado.' });
     }
 
-    if (getUserByEmail) {
-      var existingEmail = await getUserByEmail(email);
-      if (existingEmail) {
-        return res.status(400).json({ error: 'Ese correo electrónico ya está registrado en otra cuenta.' });
-      }
+    var existingEmail = await getUserByEmail(email);
+    if (existingEmail) {
+      return res.status(400).json({ error: 'Ese correo electrónico ya está registrado en otra cuenta.' });
     }
 
     var passwordHash = await bcrypt.hash(password, 10);
@@ -125,16 +188,24 @@ app.post('/api/auth/login', async function (req, res) {
       return res.status(400).json({ error: 'Ingresa tu usuario y contraseña.' });
     }
 
+    var limitKey = (req.ip || 'sin-ip') + ':' + rawUsername;
+    if (loginLimiter.isBlocked(limitKey)) {
+      return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos e inténtalo de nuevo.' });
+    }
+
     var user = await getUserByUsername(rawUsername);
     if (!user || !user.password_hash) {
+      loginLimiter.recordFailure(limitKey);
       return res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
     }
 
     var valid = await bcrypt.compare(password, user.password_hash);
     if (!valid) {
+      loginLimiter.recordFailure(limitKey);
       return res.status(401).json({ error: 'Usuario o contraseña incorrectos.' });
     }
 
+    loginLimiter.reset(limitKey);
     var token = signSessionToken(user);
     return res.json({
       token: token,
@@ -152,10 +223,12 @@ app.post('/api/auth/login', async function (req, res) {
 });
 
 // ---------- Autenticación híbrida (Token Web + Telegram) ----------
+// El token de sesión solo se acepta por body o por cabecera Authorization.
+// Nunca por query string (?token=...), porque ahí queda guardado en logs.
 function requireTelegramUser(req, res, next) {
   var authHeader = req.headers.authorization || '';
   var bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-  var token = (req.body && req.body.token) || (req.query && req.query.token) || bearerToken;
+  var token = (req.body && req.body.token) || bearerToken;
 
   if (token) {
     try {
@@ -214,12 +287,20 @@ function resolveStaffIdentity(secret, providedName) {
 }
 
 function requireStaffOrAdmin(req, res, next) {
-  var secret = (req.body && req.body.adminSecret) || req.query.adminSecret;
+  // El secreto solo se acepta por body (POST). Nunca por query string
+  // (?adminSecret=...), porque ahí queda guardado en logs.
+  var secret = (req.body && req.body.adminSecret) || '';
   var providedName = (req.body && req.body.staffName) ? String(req.body.staffName).trim() : '';
+  var limitKey = req.ip || 'sin-ip';
+  if (staffLimiter.isBlocked(limitKey)) {
+    return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos e inténtalo de nuevo.' });
+  }
   var identity = resolveStaffIdentity(secret, providedName);
   if (!identity) {
+    staffLimiter.recordFailure(limitKey);
     return res.status(401).json({ error: 'Clave de acceso incorrecta.' });
   }
+  staffLimiter.reset(limitKey);
   identity.staffName = providedName || identity.defaultName;
   req.staff = identity;
   next();
@@ -339,25 +420,42 @@ app.post('/api/admin/recharge', requireStaffOrAdmin, async function (req, res) {
     if (!req.staff.isAdmin) {
       // Si recarga al jugador se resta de su saldo operativo; si paga/descuenta al jugador se suma a su saldo operativo
       var staffDelta = isRecharge ? -absAmount : absAmount;
-      await adjustStaffWallet({
-        staffKey: req.staff.staffKey,
-        staffName: req.staff.staffName,
-        actionType: isRecharge ? 'recharge' : 'payout',
-        targetUserId: telegramId,
-        amount: staffDelta,
-        detail: (isRecharge
-          ? 'Recargó $' + absAmount + ' a jugador #' + telegramId
-          : 'Pagó/descontó $' + absAmount + ' a jugador #' + telegramId + ' (+$' + absAmount + ' en saldo operativo)')
-      });
+      try {
+        await adjustStaffWallet({
+          staffKey: req.staff.staffKey,
+          staffName: req.staff.staffName,
+          actionType: isRecharge ? 'recharge' : 'payout',
+          targetUserId: telegramId,
+          amount: staffDelta,
+          detail: (isRecharge
+            ? 'Recargó $' + absAmount + ' a jugador #' + telegramId
+            : 'Pagó/descontó $' + absAmount + ' a jugador #' + telegramId + ' (+$' + absAmount + ' en saldo operativo)')
+        });
+      } catch (e) {
+        // El ajuste operativo falló después de mover el saldo del jugador:
+        // se revierte la recarga para no dejar dinero sin respaldo.
+        try {
+          await applyDelta(telegramId, -amount, 'recarga', 'Reversión: falló el ajuste de saldo operativo');
+        } catch (revertErr) {
+          console.error('ERROR: no se pudo revertir la recarga al jugador ' + telegramId + ':', revertErr);
+        }
+        throw e;
+      }
     } else {
-      await logAdminMovement({
-        staffKey: 'admin',
-        staffName: req.staff.staffName,
-        actionType: isRecharge ? 'recharge' : 'payout',
-        targetUserId: telegramId,
-        amount: amount,
-        detail: detail + ' a jugador #' + telegramId
-      });
+      // El registro del movimiento es solo historial: si falla, la recarga
+      // ya quedó aplicada y no se debe reportar como error.
+      try {
+        await logAdminMovement({
+          staffKey: 'admin',
+          staffName: req.staff.staffName,
+          actionType: isRecharge ? 'recharge' : 'payout',
+          targetUserId: telegramId,
+          amount: amount,
+          detail: detail + ' a jugador #' + telegramId
+        });
+      } catch (e) {
+        console.error('No se pudo registrar el movimiento de admin:', e);
+      }
     }
 
     res.json({ ok: true, balance: newBalance, by: req.staff.staffName });
@@ -419,10 +517,21 @@ function publicState(session, revealDealer) {
 
 app.post('/api/blackjack/deal', requireTelegramUser, async function (req, res) {
   try {
+    // No se puede abrir una segunda mano mientras haya una activa: antes,
+    // repartir de nuevo sobrescribía la mano anterior sin cobrar la apuesta.
+    if (blackjackSessions[req.tgUser.id]) {
+      return res.status(400).json({ error: 'Ya tienes una mano activa. Termínala o abandónala antes de repartir otra.' });
+    }
+
     var u = await getOrCreateUser(req.tgUser.id, req.tgUser.username, req.tgUser.first_name);
     var bet = parseInt(req.body.bet, 10);
     if (!bet || bet <= 0) return res.status(400).json({ error: 'Apuesta inválida.' });
     if (bet > u.balance) return res.status(400).json({ error: 'Saldo insuficiente.' });
+
+    // La apuesta se descuenta AL REPARTIR y queda apartada hasta que la
+    // mano se resuelve. Así no se puede apostar el mismo dinero en varios
+    // juegos a la vez ni abandonar una mano mala gratis.
+    var balanceAfterBet = await applyDelta(req.tgUser.id, -bet, 'blackjack', 'Apuesta Blackjack');
 
     var deck = freshDeck();
     var session = {
@@ -432,15 +541,24 @@ app.post('/api/blackjack/deal', requireTelegramUser, async function (req, res) {
       bet: bet
     };
     blackjackSessions[req.tgUser.id] = session;
+    try { await saveGameSession(req.tgUser.id, 'blackjack', bet); } catch (e) { console.error('No se pudo guardar la sesión de blackjack:', e); }
 
     if (isBlackjack(session.playerHand)) {
       var dealerBJ = isBlackjack(session.dealerHand);
-      var delta = dealerBJ ? 0 : Math.floor(bet * 1.5);
-      var newBalance = u.balance;
-      if (!dealerBJ) {
-        newBalance = await applyDelta(req.tgUser.id, delta, 'blackjack', 'Blackjack — paga 3 a 2');
+      var newBalance = balanceAfterBet;
+      var delta;
+      if (dealerBJ) {
+        // Empate: se devuelve la apuesta.
+        newBalance = await applyDelta(req.tgUser.id, bet, 'blackjack', 'Empate con Blackjack del dealer — se devuelve la apuesta');
+        delta = 0;
+      } else {
+        // Blackjack paga 3 a 2: se acredita la apuesta + la ganancia.
+        var credit = bet + Math.floor(bet * 1.5);
+        newBalance = await applyDelta(req.tgUser.id, credit, 'blackjack', 'Blackjack — paga 3 a 2');
+        delta = Math.floor(bet * 1.5);
       }
       delete blackjackSessions[req.tgUser.id];
+      try { await deleteGameSession(req.tgUser.id, 'blackjack'); } catch (e) { console.error('No se pudo borrar la sesión de blackjack:', e); }
       return res.json({
         status: dealerBJ ? 'push' : 'blackjack',
         state: publicState(session, true),
@@ -449,7 +567,7 @@ app.post('/api/blackjack/deal', requireTelegramUser, async function (req, res) {
       });
     }
 
-    res.json({ status: 'playing', state: publicState(session, false), balance: u.balance });
+    res.json({ status: 'playing', state: publicState(session, false), balance: balanceAfterBet });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -463,12 +581,14 @@ app.post('/api/blackjack/hit', requireTelegramUser, async function (req, res) {
     var total = handTotal(session.playerHand);
 
     if (total > 21) {
-      var newBalance = await applyDelta(req.tgUser.id, -session.bet, 'blackjack', 'Se pasó de 21');
+      // La apuesta ya se descontó al repartir: no se vuelve a cobrar.
+      try { await deleteGameSession(req.tgUser.id, 'blackjack'); } catch (e) { console.error('No se pudo borrar la sesión de blackjack:', e); }
       delete blackjackSessions[req.tgUser.id];
+      var bustedUser = await getUser(req.tgUser.id);
       return res.json({
         status: 'lose',
         state: publicState(session, true),
-        balance: newBalance,
+        balance: bustedUser.balance,
         delta: -session.bet
       });
     }
@@ -480,31 +600,46 @@ app.post('/api/blackjack/hit', requireTelegramUser, async function (req, res) {
   }
 });
 
+// Resuelve la mano. La apuesta YA se descontó al repartir: aquí solo se
+// acredita lo que corresponde (gana: apuesta + ganancia; empate: apuesta;
+// pierde: nada). `delta` es el cambio NETO para el jugador.
 async function dealerPlayAndResolve(telegramId, session) {
+  var stake = session.bet;
+
+  try { await deleteGameSession(telegramId, 'blackjack'); } catch (e) { console.error('No se pudo borrar la sesión de blackjack:', e); }
+
   var p = handTotal(session.playerHand);
 
   if (p > 21) {
-    var newBalance = await applyDelta(telegramId, -session.bet, 'blackjack', 'Se pasó de 21');
     delete blackjackSessions[telegramId];
-    return { status: 'lose', balance: newBalance, delta: -session.bet };
+    var bustedUser = await getUser(telegramId);
+    return { status: 'lose', balance: bustedUser.balance, delta: -stake };
   }
 
   while (handTotal(session.dealerHand) < 17) session.dealerHand.push(session.deck.pop());
   var d = handTotal(session.dealerHand);
-  var status, delta = 0;
+  var status, credit = 0, delta = 0;
 
   if (d > 21 || p > d) {
     status = 'win';
-    delta = session.bet;
+    credit = stake * 2;
+    delta = stake;
   } else if (p < d) {
     status = 'lose';
-    delta = -session.bet;
+    credit = 0;
+    delta = -stake;
   } else {
     status = 'push';
+    credit = stake;
     delta = 0;
   }
 
-  var newBalance = await applyDelta(telegramId, delta, 'blackjack', 'Resultado: ' + status);
+  var newBalance;
+  if (credit > 0) {
+    newBalance = await applyDelta(telegramId, credit, 'blackjack', 'Resultado: ' + status);
+  } else {
+    newBalance = (await getUser(telegramId)).balance;
+  }
   delete blackjackSessions[telegramId];
   return { status: status, balance: newBalance, delta: delta };
 }
@@ -533,17 +668,23 @@ app.post('/api/blackjack/double', requireTelegramUser, async function (req, res)
 
     if (session.bet > u.balance) return res.status(400).json({ error: 'Saldo insuficiente para doblar.' });
 
+    // Doblar descuenta la apuesta adicional en este momento; la apuesta
+    // total de la mano pasa a ser el doble de la original.
+    await applyDelta(req.tgUser.id, -session.bet, 'blackjack', 'Doblar apuesta');
     session.bet = session.bet * 2;
+    try { await updateGameSession(req.tgUser.id, 'blackjack', session.bet); } catch (e) { console.error('No se pudo actualizar la sesión de blackjack:', e); }
     session.playerHand.push(session.deck.pop());
 
     var total = handTotal(session.playerHand);
     if (total > 21) {
-      var newBalance = await applyDelta(req.tgUser.id, -session.bet, 'blackjack', 'Doblar y se pasó de 21');
+      // La apuesta total ya está descontada: no se vuelve a cobrar.
+      try { await deleteGameSession(req.tgUser.id, 'blackjack'); } catch (e) { console.error('No se pudo borrar la sesión de blackjack:', e); }
       delete blackjackSessions[req.tgUser.id];
+      var bustedUser = await getUser(req.tgUser.id);
       return res.json({
         status: 'lose',
         state: publicState(session, true),
-        balance: newBalance,
+        balance: bustedUser.balance,
         delta: -session.bet
       });
     }
@@ -565,10 +706,13 @@ app.post('/api/blackjack/abandon', requireTelegramUser, async function (req, res
     var session = blackjackSessions[req.tgUser.id];
     if (!session) return res.json({ ok: true, active: false });
 
-    var newBalance = await applyDelta(req.tgUser.id, -session.bet, 'blackjack', 'Abandonó la partida con mano activa');
+    // La apuesta ya se descontó al repartir, así que abandonar pierde la
+    // apuesta sin ningún cobro adicional.
+    try { await deleteGameSession(req.tgUser.id, 'blackjack'); } catch (e) { console.error('No se pudo borrar la sesión de blackjack:', e); }
     delete blackjackSessions[req.tgUser.id];
+    var u = await getUser(req.tgUser.id);
 
-    res.json({ ok: true, active: true, balance: newBalance });
+    res.json({ ok: true, active: true, balance: u.balance });
   } catch (e) {
     res.status(500).json({ error: e.message });
   }
@@ -614,8 +758,14 @@ app.post('/api/roulette/spin', requireTelegramUser, async function (req, res) {
     else if (betType === 'numero') { win = number === winNumber; mult = (number === 0) ? 10 : 5; }
     else return res.status(400).json({ error: 'Tipo de apuesta inválido.' });
 
+    // La apuesta se descuenta al girar; si gana, se acredita el premio
+    // COMPLETO (apuesta x multiplicador). `delta` sigue siendo el cambio
+    // neto para el jugador, igual que antes.
+    var newBalance = await applyDelta(req.tgUser.id, -amount, 'ruleta', 'Apuesta ruleta (' + betType + ')');
     var delta = win ? amount * (mult - 1) : -amount;
-    var newBalance = await applyDelta(req.tgUser.id, delta, 'ruleta', 'Salió ' + winNumber + ' (' + c + ')');
+    if (win) {
+      newBalance = await applyDelta(req.tgUser.id, amount * mult, 'ruleta', 'Salió ' + winNumber + ' (' + c + ')');
+    }
 
     res.json({ winNumber: winNumber, color: c, win: win, delta: delta, balance: newBalance });
   } catch (e) {
@@ -648,6 +798,7 @@ app.post('/api/videopoker/deal', requireTelegramUser, async function (req, res) 
       hand: hand,
       bet: betAmount
     };
+    try { await saveGameSession(req.tgUser.id, 'videopoker', betAmount); } catch (e) { console.error('No se pudo guardar la sesión de video póker:', e); }
 
     res.json({
       hand: hand,
@@ -680,16 +831,21 @@ app.post('/api/videopoker/draw', requireTelegramUser, async function (req, res) 
     var resultType = pokerLogic.evalHand(hand);
     var multiplier = pokerLogic.PAY_TABLE[resultType] || 0;
     var winnings = session.bet * multiplier;
+    // La apuesta YA se descontó en /deal: aquí se acredita el premio
+    // COMPLETO. Antes se acreditaba `winnings - bet`, o sea que cada mano
+    // pagaba una apuesta menos de lo que dice la tabla.
+    // `delta` en la respuesta sigue siendo la ganancia NETA, como antes.
     var delta = winnings - session.bet;
 
+    try { await deleteGameSession(req.tgUser.id, 'videopoker'); } catch (e) { console.error('No se pudo borrar la sesión de video póker:', e); }
+    delete activePokerGames[req.tgUser.id];
+
     var finalBalance;
-    if (delta !== 0) {
-      finalBalance = await applyDelta(req.tgUser.id, delta, 'videopoker', 'Premio Video Póker (' + resultType + ')');
+    if (winnings > 0) {
+      finalBalance = await applyDelta(req.tgUser.id, winnings, 'videopoker', 'Premio Video Póker (' + resultType + ')');
     } else {
       finalBalance = (await getUser(req.tgUser.id)).balance;
     }
-
-    delete activePokerGames[req.tgUser.id];
 
     res.json({
       hand: hand,
@@ -729,6 +885,7 @@ app.post('/api/minas/start', requireTelegramUser, async function (req, res) {
     }
 
     var newBalance = await applyDelta(req.tgUser.id, -bet, 'minas', 'Apuesta inicial de Minas');
+    try { await saveGameSession(req.tgUser.id, 'minas', bet); } catch (e) { console.error('No se pudo guardar la sesión de minas:', e); }
 
     var bombs = minasLogic.pickBombs(minesCount);
     var session = {
@@ -759,6 +916,7 @@ app.post('/api/minas/reveal', requireTelegramUser, async function (req, res) {
 
     if (session.bombs.indexOf(index) !== -1) {
       var bombs = session.bombs;
+      try { await deleteGameSession(req.tgUser.id, 'minas'); } catch (e) { console.error('No se pudo borrar la sesión de minas:', e); }
       delete minasSessions[req.tgUser.id];
       var u = await getUser(req.tgUser.id);
       return res.json({ status: 'lose', bombs: bombs, balance: u.balance });
@@ -770,6 +928,7 @@ app.post('/api/minas/reveal', requireTelegramUser, async function (req, res) {
 
     if (k === minasLogic.N - session.minesCount) {
       var payout = Math.floor(session.bet * session.mult);
+      try { await deleteGameSession(req.tgUser.id, 'minas'); } catch (e) { console.error('No se pudo borrar la sesión de minas:', e); }
       var newBalance = await applyDelta(req.tgUser.id, payout, 'minas', 'Tablero limpiado en Minas');
       var bombs = session.bombs;
       delete minasSessions[req.tgUser.id];
@@ -790,6 +949,7 @@ app.post('/api/minas/cashout', requireTelegramUser, async function (req, res) {
     if (session.revealed.length === 0) return res.status(400).json({ error: 'Debes destapar al menos una casilla.' });
 
     var payout = Math.floor(session.bet * session.mult);
+    try { await deleteGameSession(req.tgUser.id, 'minas'); } catch (e) { console.error('No se pudo borrar la sesión de minas:', e); }
     var newBalance = await applyDelta(req.tgUser.id, payout, 'minas', 'Cobro exitoso en Minas (x' + session.mult.toFixed(2) + ')');
     var bombs = session.bombs;
     delete minasSessions[req.tgUser.id];
@@ -821,6 +981,7 @@ app.post('/api/hilo/start', requireTelegramUser, async function (req, res) {
     if (bet > u.balance) return res.status(400).json({ error: 'Saldo insuficiente.' });
 
     var newBalance = await applyDelta(req.tgUser.id, -bet, 'hilo', 'Apuesta inicial Hi-Lo');
+    try { await saveGameSession(req.tgUser.id, 'hilo', bet); } catch (e) { console.error('No se pudo guardar la sesión de hilo:', e); }
     var deck = hiloLogic.freshDeck();
     var current = deck.pop();
 
@@ -885,6 +1046,7 @@ app.post('/api/hilo/guess', requireTelegramUser, async function (req, res) {
     else if (guess === 'equal') isWin = nextCard.val === session.current.val;
 
     if (!isWin) {
+      try { await deleteGameSession(req.tgUser.id, 'hilo'); } catch (e) { console.error('No se pudo borrar la sesión de hilo:', e); }
       delete hiloSessions[req.tgUser.id];
       var u = await getUser(req.tgUser.id);
       return res.json({ status: 'lose', nextCard: nextCard, balance: u.balance });
@@ -897,6 +1059,7 @@ app.post('/api/hilo/guess', requireTelegramUser, async function (req, res) {
     if (session.deck.length === 0) {
       var mult = hiloLogic.TARGET_RTP / session.pCum;
       var payout = Math.floor(session.bet * mult);
+      try { await deleteGameSession(req.tgUser.id, 'hilo'); } catch (e) { console.error('No se pudo borrar la sesión de hilo:', e); }
       var newBalance = await applyDelta(req.tgUser.id, payout, 'hilo', 'Mazo terminado en Hi-Lo');
       delete hiloSessions[req.tgUser.id];
       return res.json({ status: 'autocash', nextCard: nextCard, balance: newBalance, payout: payout });
@@ -917,6 +1080,7 @@ app.post('/api/hilo/cashout', requireTelegramUser, async function (req, res) {
 
     var mult = hiloLogic.TARGET_RTP / session.pCum;
     var payout = Math.floor(session.bet * mult);
+    try { await deleteGameSession(req.tgUser.id, 'hilo'); } catch (e) { console.error('No se pudo borrar la sesión de hilo:', e); }
     var newBalance = await applyDelta(req.tgUser.id, payout, 'hilo', 'Cobro exitoso en Hi-Lo');
     delete hiloSessions[req.tgUser.id];
 
@@ -933,82 +1097,13 @@ app.post('/api/hilo/abandon', requireTelegramUser, async function (req, res) {
 
     var u = await getUser(req.tgUser.id);
     var balance = u ? u.balance : 0;
-    if (!session.betDeducted && session.bet > 0) {
-      balance = await applyDelta(req.tgUser.id, -session.bet, 'hilo', 'Abandonó partida activa de Hi-Lo');
-    }
+    // La apuesta ya se descontó al iniciar, así que abandonar pierde la
+    // apuesta sin ningún cobro adicional.
+    try { await deleteGameSession(req.tgUser.id, 'hilo'); } catch (e) { console.error('No se pudo borrar la sesión de hilo:', e); }
     delete hiloSessions[req.tgUser.id];
     res.json({ ok: true, active: true, balance: balance });
   } catch (e) {
     res.status(500).json({ error: e.message });
-  }
-});
-
-// ---------- TRAGAMONEDAS (SLOTS) ----------
-const SLOT_SYMBOLS = [
-  { id: 'cherry',  icon: '🍒', weight: 30, mult3: 3,  mult2: 1 },
-  { id: 'lemon',   icon: '🍋', weight: 25, mult3: 5,  mult2: 0 },
-  { id: 'clover',  icon: '🍀', weight: 18, mult3: 10, mult2: 0 },
-  { id: 'bell',    icon: '🔔', weight: 12, mult3: 18, mult2: 0 },
-  { id: 'diamond', icon: '💎', weight: 8,  mult3: 35, mult2: 0 },
-  { id: 'seven',   icon: '7️⃣', weight: 4,  mult3: 80, mult2: 0 }
-];
-const SLOT_TOTAL_WEIGHT = SLOT_SYMBOLS.reduce(function (acc, s) { return acc + s.weight; }, 0);
-
-function pickSlotSymbol() {
-  var r = Math.random() * SLOT_TOTAL_WEIGHT;
-  var acc = 0;
-  for (var i = 0; i < SLOT_SYMBOLS.length; i++) {
-    acc += SLOT_SYMBOLS[i].weight;
-    if (r < acc) return SLOT_SYMBOLS[i];
-  }
-  return SLOT_SYMBOLS[SLOT_SYMBOLS.length - 1];
-}
-
-function evaluateReels(reels) {
-  var a = reels[0], b = reels[1], c = reels[2];
-  if (a.id === b.id && b.id === c.id) {
-    return { label: 'Triple ' + a.icon, mult: a.mult3 };
-  }
-  if (a.id === 'cherry' && b.id === 'cherry' && a.mult2 > 0) {
-    return { label: 'Doble 🍒', mult: a.mult2 };
-  }
-  return { label: 'Sin premio', mult: 0 };
-}
-
-app.post('/api/slots/spin', requireTelegramUser, async function (req, res) {
-  try {
-    var u = await getOrCreateUser(req.tgUser.id, req.tgUser.username, req.tgUser.first_name);
-    var bet = parseInt(req.body.bet, 10);
-
-    if (!bet || bet <= 0) {
-      return res.status(400).json({ error: 'Apuesta inválida.' });
-    }
-    if (bet > Number(u.balance || 0)) {
-      return res.status(400).json({ error: 'Saldo insuficiente.' });
-    }
-
-    var reels = [pickSlotSymbol(), pickSlotSymbol(), pickSlotSymbol()];
-    var verdict = evaluateReels(reels);
-    var winnings = bet * verdict.mult;
-    var delta = winnings - bet;
-
-    var newBalance = await applyDelta(
-      req.tgUser.id,
-      delta,
-      'slots',
-      'Tragamonedas (' + verdict.label + ')'
-    );
-
-    return res.json({
-      reels: reels.map(function (s) { return s.icon; }),
-      resultLabel: verdict.label,
-      mult: verdict.mult,
-      delta: delta,
-      balance: newBalance
-    });
-  } catch (e) {
-    console.error('Error en /api/slots/spin:', e);
-    return res.status(500).json({ error: 'No se pudo realizar el giro.' });
   }
 });
 
@@ -1040,7 +1135,6 @@ app.post('/api/carreras/bet', requireTelegramUser, async function (req, res) {
   }
 });
 
-carreras.start();
 
 // ---------- GESTIÓN DE WEBSOCKETS (PÓKER MULTIJUGADOR) ----------
 const multiplayerPokerRooms = {};
@@ -1064,10 +1158,15 @@ function triggerShowdown(room, activePlayers) {
   var winners = [];
 
   activePlayers.forEach(function (p) {
-    var combined = p.cards.concat(room.communityCards);
-    var evalRes = pokerLogic.evalHand ? pokerLogic.evalHand(combined) : 'Carta alta';
-    var score = pokerLogic.PAY_TABLE && pokerLogic.PAY_TABLE[evalRes] ? pokerLogic.PAY_TABLE[evalRes] : 1;
-    p.lastHandEvaluation = evalRes;
+    // Se evalúan las 7 cartas (2 propias + 5 comunitarias) con
+    // evalBestHand, que prueba las 21 combinaciones de 5 y desempata por
+    // kicker. Antes se usaba evalHand (evaluador de 5 cartas exactas)
+    // sobre 7 cartas, así que casi nunca detectaba color ni escalera, y
+    // el puntaje venía de la tabla de pagos de video póker, donde carta
+    // alta y par de Jotas empataban en 1.
+    var best = pokerLogic.evalBestHand(p.cards, room.communityCards);
+    var score = best.score;
+    p.lastHandEvaluation = best.name;
     if (score > bestScore) {
       bestScore = score;
       winners = [p];
@@ -1094,6 +1193,44 @@ function triggerShowdown(room, activePlayers) {
   room.pot = 0;
 }
 
+io.use(function (socket, next) {
+  // Autenticación del WebSocket: se acepta el JWT de sesión web o el
+  // initData de Telegram. Sin credenciales válidas el socket solo juega
+  // con fichas ficticias y NUNCA toca saldos reales.
+  var auth = socket.handshake.auth || {};
+
+  if (auth.token) {
+    try {
+      var decoded = jwt.verify(auth.token, JWT_SECRET);
+      socket.data.user = {
+        id: Number(decoded.id),
+        username: decoded.username,
+        name: decoded.username,
+        authType: 'web'
+      };
+      return next();
+    } catch (e) {
+      // Token inválido: se intenta con initData antes de caer a invitado.
+    }
+  }
+
+  if (auth.initData && BOT_TOKEN) {
+    var tgUser = verifyInitData(auth.initData, BOT_TOKEN);
+    if (tgUser) {
+      socket.data.user = {
+        id: Number(tgUser.id),
+        username: tgUser.username,
+        name: tgUser.first_name || tgUser.username,
+        authType: 'telegram'
+      };
+      return next();
+    }
+  }
+
+  socket.data.user = null;
+  return next();
+});
+
 io.on('connection', function (socket) {
   console.log('Cliente conectado por WebSockets:', socket.id);
 
@@ -1117,24 +1254,29 @@ io.on('connection', function (socket) {
     var existingPlayer = room.players.find(function (p) { return p.id === socket.id; });
 
     if (!existingPlayer) {
-      var tgId = data && data.telegramId ? parseInt(data.telegramId, 10) : null;
+      // La identidad viene SOLO de la autenticación del socket (JWT o
+      // initData de Telegram). El cliente ya no puede mandar un
+      // telegramId ajeno y jugar con el saldo real de otra persona.
+      var authedUser = socket.data.user;
       var userRecord = null;
 
       try {
-        if (tgId) {
-          userRecord = await getUser(tgId);
+        if (authedUser) {
+          userRecord = await getUser(authedUser.id);
         }
       } catch (err) {
         console.error('Error buscando usuario para póker:', err);
       }
 
-      var initialChips = userRecord ? userRecord.balance : ((data && data.chips) || 1000);
-      var realTelegramId = userRecord ? userRecord.telegram_id : tgId;
+      // Jugador autenticado: juega con su saldo real. Invitado: 1000
+      // fichas ficticias que nunca se liquidan contra la base de datos.
+      var initialChips = userRecord ? Number(userRecord.balance) || 0 : 1000;
+      var realTelegramId = userRecord ? userRecord.telegram_id : null;
 
      room.players.push({
         id: socket.id,
         telegramId: realTelegramId,
-        name: (data && data.name) || (userRecord ? userRecord.first_name : 'Jugador'),
+        name: (data && data.name) || (userRecord ? userRecord.first_name : (authedUser ? authedUser.name : 'Invitado')),
         chips: initialChips,
         initialHandChips: initialChips,
         currentBet: 0,
@@ -1355,6 +1497,19 @@ async function sincronizarSaldosBD(room) {
   }
 }
 
-server.listen(PORT, function () {
-  console.log('Casino por pinche gusto corriendo en el puerto ' + PORT);
-});
+// ---------- Arranque ----------
+// Se inicializa la base de datos y se reembolsan las apuestas de partidas
+// que quedaron sin liquidar (por un reinicio o redeploy) ANTES de empezar
+// a escuchar: así ninguna partida nueva puede colarse en el reembolso.
+(async function startServer() {
+  try {
+    await initDb();
+    await refundInterruptedSessions();
+  } catch (e) {
+    console.error('Error en la inicialización de la base de datos:', e);
+  }
+  carreras.start();
+  server.listen(PORT, function () {
+    console.log('Casino por pinche gusto corriendo en el puerto ' + PORT);
+  });
+})();

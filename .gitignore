@@ -1,0 +1,12 @@
+# Secretos y datos locales: nunca se suben al repo.
+.env
+local.db
+local.db-journal
+*.db
+*.db-journal
+
+# Dependencias
+node_modules/
+
+# Sistema
+.DS_Store

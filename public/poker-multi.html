@@ -158,7 +158,12 @@
 
   var myName = "Jugador";
   var myBalance = 1000;
-  var socket = io();
+  // Autenticación del WebSocket: se manda el JWT de sesión web (si el
+  // jugador inició sesión en la web) y el initData de Telegram. El
+  // servidor verifica las credenciales y solo así permite jugar con saldo
+  // real; sin credenciales válidas se juega con fichas ficticias.
+  var webToken = localStorage.getItem('casino_token') || '';
+  var socket = io({ auth: { token: webToken, initData: initData } });
 
   var el = {
     myName: document.getElementById('myName'),
@@ -182,7 +187,7 @@
   fetch('/api/me', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ initData: initData })
+      body: JSON.stringify({ initData: initData, token: webToken })
   })
   .then(function(r) { return r.json(); })
   .then(function(data) {
@@ -197,16 +202,14 @@
 
       socket.emit('join_multiplayer_table', {
           roomId: 'mesa_poker_1',
-          name: myName,
-          chips: myBalance
+          name: myName
       });
       el.msg.textContent = 'Te has sentado en la mesa.';
   })
   .catch(function() {
       socket.emit('join_multiplayer_table', {
           roomId: 'mesa_poker_1',
-          name: 'Invitado Web',
-          chips: 1000
+          name: 'Invitado Web'
       });
   });
 
