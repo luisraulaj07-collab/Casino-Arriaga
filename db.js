@@ -121,6 +121,22 @@ async function initDb() {
       );
     `);
 
+    // Banco del casino: fondo de la casa, una sola fila (id = 1). Es el
+    // control de fondo del admin principal: solo se mueve con sus ajustes
+    // manuales (agregar/retirar) y NO bloquea pagos de juegos, apuestas
+    // deportivas ni recargas. Arranca en 0.
+    await db.execute(`
+      CREATE TABLE IF NOT EXISTS house_bank (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        balance INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+    `);
+
+    await db.execute(`
+      INSERT OR IGNORE INTO house_bank (id, balance) VALUES (1, 0)
+    `);
+
     // Apuestas deportivas: eventos creados por el admin con momios
     // dinámicos por pozos (ver deportes.js). pool_draw es NULL en
     // deportes sin empate (americano, básquetbol, box, béisbol).
@@ -415,6 +431,99 @@ async function listStaffMovements(staffKey, limit = 50) {
   return res.rows;
 }
 
+// ---------- Banco del casino (fondo de la casa) ----------
+// Resumen para el panel del admin principal: fondo del banco, total en
+// saldos de jugadores, total en saldo operativo de colaboradores, total
+// general y últimos movimientos del banco (auditoría en staff_movements
+// con action_type bank_add / bank_withdraw).
+async function getHouseBankSummary() {
+  await db.execute("INSERT OR IGNORE INTO house_bank (id, balance) VALUES (1, 0)");
+
+  const bankRes = await db.execute("SELECT balance FROM house_bank WHERE id = 1");
+  const bank = Number(bankRes.rows[0] && bankRes.rows[0].balance) || 0;
+
+  const playersRes = await db.execute(
+    "SELECT COALESCE(SUM(balance), 0) AS total FROM users"
+  );
+  const playersTotal = Number(playersRes.rows[0] && playersRes.rows[0].total) || 0;
+
+  const staffRes = await db.execute(
+    "SELECT COALESCE(SUM(balance), 0) AS total FROM staff_wallets"
+  );
+  const staffTotal = Number(staffRes.rows[0] && staffRes.rows[0].total) || 0;
+
+  const movementsRes = await db.execute({
+    sql: `
+      SELECT id, staff_key, staff_name, action_type, amount, balance_after, detail, created_at
+      FROM staff_movements
+      WHERE action_type IN ('bank_add', 'bank_withdraw')
+      ORDER BY id DESC
+      LIMIT 10
+    `,
+    args: [],
+  });
+
+  return {
+    bank: bank,
+    playersTotal: playersTotal,
+    staffTotal: staffTotal,
+    grandTotal: bank + playersTotal + staffTotal,
+    movements: movementsRes.rows,
+  };
+}
+
+// Ajuste manual del banco por el admin principal. amount con signo:
+// positivo agrega fondo, negativo retira. UPDATE condicional atómico: el
+// banco nunca queda en negativo aunque dos ajustes lleguen al mismo
+// tiempo; retirar más de lo disponible se rechaza sin tocar el saldo.
+async function adjustHouseBank({ staffName, amount, detail }) {
+  const numericAmount = Number(amount) || 0;
+
+  await db.execute("INSERT OR IGNORE INTO house_bank (id, balance) VALUES (1, 0)");
+
+  const updateRes = await db.execute({
+    sql: "UPDATE house_bank SET balance = balance + ?, updated_at = datetime('now') WHERE id = 1 AND balance + ? >= 0",
+    args: [numericAmount, numericAmount],
+  });
+
+  if (!updateRes.rowsAffected) {
+    const bankRes = await db.execute("SELECT balance FROM house_bank WHERE id = 1");
+    const current = Number(bankRes.rows[0] && bankRes.rows[0].balance) || 0;
+    throw new Error(
+      "Fondo insuficiente en el banco para retirar $" +
+        Math.abs(numericAmount).toLocaleString("es-MX") +
+        ". Disponible: $" +
+        current.toLocaleString("es-MX") +
+        "."
+    );
+  }
+
+  const balanceRes = await db.execute("SELECT balance FROM house_bank WHERE id = 1");
+  const nextBalance = Number(balanceRes.rows[0].balance) || 0;
+
+  // Auditoría: quién, monto con signo, motivo (en detail) y fecha. Si el
+  // registro falla, el saldo ya quedó correcto.
+  try {
+    await db.execute({
+      sql: `
+        INSERT INTO staff_movements (staff_key, staff_name, action_type, target_user_id, amount, balance_after, detail)
+        VALUES ('admin', ?, ?, NULL, ?, ?, ?)
+      `,
+      args: [
+        staffName || "Admin",
+        numericAmount > 0 ? "bank_add" : "bank_withdraw",
+        numericAmount,
+        nextBalance,
+        detail || "",
+      ],
+    });
+  } catch (e) {
+    console.error("No se pudo registrar el movimiento del banco:", e);
+  }
+
+  return { balance: nextBalance };
+}
+
 // ---------- Sesiones de juego con apuesta cobrada ----------
 // Se crea una fila cuando se descuenta la apuesta y se borra cuando la
 // partida se resuelve. Si el servidor se reinicia a media partida, al
@@ -476,6 +585,8 @@ module.exports = {
   adjustStaffWallet,
   logAdminMovement,
   listStaffMovements,
+  getHouseBankSummary,
+  adjustHouseBank,
   saveGameSession,
   updateGameSession,
   deleteGameSession,

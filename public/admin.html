@@ -59,6 +59,13 @@
     max-height: 240px;
     overflow-y: auto;
   }
+  .bank-total {
+    font-size: 28px;
+    font-weight: 800;
+    color: var(--gold);
+    margin: 2px 0 8px;
+    word-break: break-all;
+  }
   .pos {
     color: #7fd88f;
     font-weight: 700;
@@ -87,6 +94,24 @@
       <button id="loadBtn">Ver panel</button>
     </div>
     <div class="error" id="err"></div>
+  </div>
+
+  <!-- Banco del casino: fondo de la casa (solo admin principal) -->
+  <div class="panel" id="bankPanel" style="display:none">
+    <div class="section-title">🏦 Banco del casino</div>
+    <div class="bank-total" id="bankBalance">$0</div>
+    <div id="bankBreakdown" style="margin-bottom:10px"></div>
+    <div class="row" style="flex-wrap:wrap">
+      <input type="number" id="bankAmount" step="1" min="1" placeholder="Monto">
+      <input type="text" id="bankReason" placeholder="Motivo (opcional)">
+    </div>
+    <div class="row" style="flex-wrap:wrap">
+      <button id="bankAddBtn">Agregar fondo</button>
+      <button type="button" class="secondary" id="bankWithdrawBtn">Retirar</button>
+    </div>
+    <div class="msg" id="bankMsg"></div>
+    <div class="section-title" style="margin-top:12px">Últimos movimientos del banco</div>
+    <div id="bankMovements" class="mov-list"></div>
   </div>
 
   <!-- Bloque exclusivo del Admin para dar o descontar saldo operativo a colaboradores -->
@@ -214,6 +239,15 @@
     secret: document.getElementById('secret'),
     loadBtn: document.getElementById('loadBtn'),
     err: document.getElementById('err'),
+    bankPanel: document.getElementById('bankPanel'),
+    bankBalance: document.getElementById('bankBalance'),
+    bankBreakdown: document.getElementById('bankBreakdown'),
+    bankAmount: document.getElementById('bankAmount'),
+    bankReason: document.getElementById('bankReason'),
+    bankAddBtn: document.getElementById('bankAddBtn'),
+    bankWithdrawBtn: document.getElementById('bankWithdrawBtn'),
+    bankMsg: document.getElementById('bankMsg'),
+    bankMovements: document.getElementById('bankMovements'),
     staffFundPanel: document.getElementById('staffFundPanel'),
     walletsSummary: document.getElementById('walletsSummary'),
     staffTargetSelect: document.getElementById('staffTargetSelect'),
@@ -352,6 +386,94 @@
       '<div class="user-row"><span><b>Alejandro</b> (Colaborador 2 · saldo operativo)</span><b>' + fmtMoney(s2) + '</b></div>';
   }
 
+  // ---------- Banco del casino (solo admin principal) ----------
+  function renderBank(data) {
+    if (!data) return;
+    el.bankBalance.textContent = fmtMoney(data.bank || 0);
+    el.bankBreakdown.innerHTML =
+      '<div class="user-row"><span>En saldos de jugadores</span><b>' + fmtMoney(data.playersTotal || 0) + '</b></div>' +
+      '<div class="user-row"><span>En saldo operativo de colaboradores</span><b>' + fmtMoney(data.staffTotal || 0) + '</b></div>' +
+      '<div class="user-row"><span><b>Total general en el casino</b></span><b>' + fmtMoney(data.grandTotal || 0) + '</b></div>';
+
+    el.bankMovements.innerHTML = '';
+    var movements = data.movements || [];
+    if (!movements.length) {
+      el.bankMovements.innerHTML = '<div class="user-meta">Sin movimientos del banco aún.</div>';
+      return;
+    }
+    movements.forEach(function(m) {
+      var row = document.createElement('div');
+      row.className = 'mov-row';
+
+      var left = document.createElement('div');
+      var title = document.createElement('b');
+      title.style.color = 'var(--gold)';
+      title.textContent = m.detail || m.action_type;
+      var sub = document.createElement('div');
+      sub.className = 'user-meta';
+      var metaParts = [];
+      if (m.created_at) metaParts.push(m.created_at);
+      if (m.balance_after !== null && m.balance_after !== undefined) {
+        metaParts.push('Banco: ' + fmtMoney(m.balance_after));
+      }
+      sub.textContent = metaParts.join(' · ');
+      left.appendChild(title);
+      left.appendChild(sub);
+
+      var amt = Number(m.amount || 0);
+      var right = document.createElement('div');
+      right.className = amt >= 0 ? 'pos' : 'neg';
+      right.textContent = (amt >= 0 ? '+' : '') + fmtMoney(amt);
+
+      row.appendChild(left);
+      row.appendChild(right);
+      el.bankMovements.appendChild(row);
+    });
+  }
+
+  function loadBank() {
+    spApi('/api/admin/bank', {}).then(function(data) {
+      if (data.error) {
+        el.bankMsg.textContent = data.error;
+        return;
+      }
+      renderBank(data);
+    }).catch(function() {
+      el.bankMsg.textContent = 'Error de conexión al cargar el banco.';
+    });
+  }
+
+  function adjustBank(isAdd) {
+    el.bankMsg.textContent = '';
+    var rawAmount = parseInt(el.bankAmount.value, 10);
+    if (!rawAmount || isNaN(rawAmount) || rawAmount <= 0) {
+      el.bankMsg.textContent = 'Escribe un monto mayor a 0.';
+      return;
+    }
+    var reason = el.bankReason.value.trim();
+    var verb = isAdd ? 'agregar' : 'retirar';
+    if (!confirm('¿' + (isAdd ? 'Agregar' : 'Retirar') + ' ' + fmtMoney(rawAmount) +
+        (isAdd ? ' al banco del casino?' : ' del banco del casino?') +
+        (reason ? '\nMotivo: ' + reason : ''))) return;
+
+    spApi('/api/admin/bank/adjust', {
+      amount: isAdd ? rawAmount : -rawAmount,
+      reason: reason
+    }).then(function(data) {
+      if (data.error) {
+        el.bankMsg.textContent = data.error;
+        return;
+      }
+      renderBank(data);
+      el.bankMsg.textContent = 'Listo: se ' + (isAdd ? 'agregaron' : 'retiraron') + ' ' +
+        fmtMoney(rawAmount) + '. Nuevo total del banco: ' + fmtMoney(data.bank);
+      el.bankAmount.value = '';
+      el.bankReason.value = '';
+    }).catch(function() {
+      el.bankMsg.textContent = 'Error de conexión al ' + verb + ' fondo del banco.';
+    });
+  }
+
   function renderMovements(movements) {
     el.movementsList.innerHTML = '';
     if (!movements || !movements.length) {
@@ -375,7 +497,8 @@
       if (m.created_at) metaParts.push(m.created_at);
       if (m.target_user_id) metaParts.push('Jugador ID: ' + m.target_user_id);
       if (m.balance_after !== null && m.balance_after !== undefined) {
-        metaParts.push('Saldo op.: ' + fmtMoney(m.balance_after));
+        var isBankMov = m.action_type === 'bank_add' || m.action_type === 'bank_withdraw';
+        metaParts.push((isBankMov ? 'Banco: ' : 'Saldo op.: ') + fmtMoney(m.balance_after));
       }
       sub.textContent = metaParts.join(' · ');
 
@@ -410,6 +533,13 @@
     el.staffFundMsg.textContent = '';
     el.staffRole.textContent = 'Acceso: Pendiente';
     el.logoutBtn.style.display = 'none';
+    el.bankPanel.style.display = 'none';
+    el.bankBalance.textContent = '$0';
+    el.bankBreakdown.innerHTML = '';
+    el.bankAmount.value = '';
+    el.bankReason.value = '';
+    el.bankMsg.textContent = '';
+    el.bankMovements.innerHTML = '';
     el.staffFundPanel.style.display = 'none';
     el.resetPasswordPanel.style.display = 'none';
     el.resetUsername.value = '';
@@ -460,10 +590,13 @@
       el.staffRole.textContent = roleText;
 
       if (isAdmin) {
+        el.bankPanel.style.display = '';
         el.staffFundPanel.style.display = '';
         el.resetPasswordPanel.style.display = '';
         renderWallets(data.wallets);
+        loadBank();
       } else {
+        el.bankPanel.style.display = 'none';
         el.staffFundPanel.style.display = 'none';
         el.resetPasswordPanel.style.display = 'none';
       }
@@ -751,6 +884,9 @@
     }
     setTimeout(function() { el.resetPasswordCopyBtn.textContent = 'Copiar'; }, 2000);
   });
+
+  el.bankAddBtn.addEventListener('click', function() { adjustBank(true); });
+  el.bankWithdrawBtn.addEventListener('click', function() { adjustBank(false); });
 
   el.loadBtn.addEventListener('click', loadPanel);
   el.logoutBtn.addEventListener('click', logoutPanel);
