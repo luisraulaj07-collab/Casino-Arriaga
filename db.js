@@ -121,21 +121,33 @@ async function initDb() {
       );
     `);
 
-    // Banco del casino: fondo de la casa, una sola fila (id = 1). Es el
-    // control de fondo del admin principal: solo se mueve con sus ajustes
-    // manuales (agregar/retirar) y NO bloquea pagos de juegos, apuestas
-    // deportivas ni recargas. Arranca en 0.
+    // Banco del casino: FONDO TOTAL de la casa, una sola fila (id = 1).
+    // Es el control de fondo del admin principal: solo se mueve con sus
+    // ajustes manuales (agregar/retirar) y NO bloquea pagos de juegos,
+    // apuestas deportivas ni recargas. El disponible para apuestas se
+    // calcula en vivo como fondo total - jugadores - saldo operativo.
+    // migrated_disponible marca la reclasificación única del modelo
+    // anterior (ver migrateHouseBankToDisponible). Arranca en 0.
     await db.execute(`
       CREATE TABLE IF NOT EXISTS house_bank (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         balance INTEGER NOT NULL DEFAULT 0,
+        migrated_disponible INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
     `);
 
+    try {
+      await db.execute(
+        `ALTER TABLE house_bank ADD COLUMN migrated_disponible INTEGER NOT NULL DEFAULT 0`
+      );
+    } catch (e) {}
+
     await db.execute(`
       INSERT OR IGNORE INTO house_bank (id, balance) VALUES (1, 0)
     `);
+
+    await migrateHouseBankToDisponible();
 
     // Apuestas deportivas: eventos creados por el admin con momios
     // dinámicos por pozos (ver deportes.js). pool_draw es NULL en
@@ -431,32 +443,137 @@ async function listStaffMovements(staffKey, limit = 50) {
   return res.rows;
 }
 
-// ---------- Banco del casino (fondo de la casa) ----------
-// Resumen para el panel del admin principal: fondo del banco, total en
-// saldos de jugadores, total en saldo operativo de colaboradores, total
-// general y últimos movimientos del banco (auditoría en staff_movements
-// con action_type bank_add / bank_withdraw).
-async function getHouseBankSummary() {
+// ---------- Banco del casino (fondo total de la casa) ----------
+// house_bank.balance es el FONDO TOTAL de Arriaga. El dinero de jugadores
+// y colaboradores no se suma a ese fondo: ya forma parte de él y se resta
+// para saber cuánto queda disponible para aceptar apuestas:
+// disponible = fondo total - saldos de jugadores - saldo operativo.
+// Es solo una señal de control; no bloquea juegos, apuestas ni recargas.
+function formatPesos(amount) {
+  const numericAmount = Number(amount) || 0;
+  return (numericAmount < 0 ? "-$" : "$") +
+    Math.abs(numericAmount).toLocaleString("es-MX");
+}
+
+// Migración única desde el modelo anterior. Antes, house_bank era el
+// disponible que Arriaga había dejado manualmente y el panel lo sumaba
+// con jugadores + operativo, contando dos veces el mismo dinero. Para
+// conservar exactamente ese disponible inicial, el nuevo fondo total es:
+// banco anterior + saldos de jugadores + saldo operativo.
+// La bandera migrated_disponible y el UPDATE condicional dentro de una
+// transacción de escritura hacen la migración idempotente: reiniciar el
+// servidor o llamarla de nuevo nunca la aplica dos veces. La auditoría se
+// inserta en la misma transacción y aclara que es una reclasificación,
+// no dinero nuevo.
+async function migrateHouseBankToDisponible() {
+  await db.execute(`
+    CREATE TABLE IF NOT EXISTS house_bank (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      balance INTEGER NOT NULL DEFAULT 0,
+      migrated_disponible INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    )
+  `);
+  try {
+    await db.execute(
+      `ALTER TABLE house_bank ADD COLUMN migrated_disponible INTEGER NOT NULL DEFAULT 0`
+    );
+  } catch (e) {}
   await db.execute("INSERT OR IGNORE INTO house_bank (id, balance) VALUES (1, 0)");
 
-  const bankRes = await db.execute("SELECT balance FROM house_bank WHERE id = 1");
-  const bank = Number(bankRes.rows[0] && bankRes.rows[0].balance) || 0;
+  const tx = await db.transaction("write");
+  try {
+    const bankRes = await tx.execute(
+      "SELECT balance, migrated_disponible FROM house_bank WHERE id = 1"
+    );
+    const bankRow = bankRes.rows[0] || {};
+    if (Number(bankRow.migrated_disponible) === 1) {
+      await tx.commit();
+      return { migrated: false };
+    }
 
-  const playersRes = await db.execute(
-    "SELECT COALESCE(SUM(balance), 0) AS total FROM users"
-  );
-  const playersTotal = Number(playersRes.rows[0] && playersRes.rows[0].total) || 0;
+    const previousBank = Number(bankRow.balance) || 0;
+    const playersRes = await tx.execute(
+      "SELECT COALESCE(SUM(balance), 0) AS total FROM users"
+    );
+    const playersTotal = Number(playersRes.rows[0] && playersRes.rows[0].total) || 0;
+    const staffRes = await tx.execute(
+      "SELECT COALESCE(SUM(balance), 0) AS total FROM staff_wallets"
+    );
+    const staffTotal = Number(staffRes.rows[0] && staffRes.rows[0].total) || 0;
 
-  const staffRes = await db.execute(
-    "SELECT COALESCE(SUM(balance), 0) AS total FROM staff_wallets"
-  );
-  const staffTotal = Number(staffRes.rows[0] && staffRes.rows[0].total) || 0;
+    const adjustment = playersTotal + staffTotal;
+    const fundTotal = previousBank + adjustment;
+    const updateRes = await tx.execute({
+      sql: `
+        UPDATE house_bank
+        SET balance = ?, migrated_disponible = 1, updated_at = datetime('now')
+        WHERE id = 1 AND migrated_disponible = 0
+      `,
+      args: [fundTotal],
+    });
+
+    if (!updateRes.rowsAffected) {
+      await tx.rollback();
+      return { migrated: false };
+    }
+
+    const detail =
+      "Migración del banco: el saldo anterior (" + formatPesos(previousBank) +
+      ") se reclasifica como disponible sumando saldos de jugadores (" +
+      formatPesos(playersTotal) + ") y saldo operativo (" +
+      formatPesos(staffTotal) + ") al fondo total; es una reclasificación " +
+      "contable, no dinero nuevo. Disponible inicial: " +
+      formatPesos(previousBank) + ".";
+
+    await tx.execute({
+      sql: `
+        INSERT INTO staff_movements
+          (staff_key, staff_name, action_type, target_user_id, amount, balance_after, detail)
+        VALUES ('admin', 'Sistema', 'bank_migration', NULL, ?, ?, ?)
+      `,
+      args: [adjustment, fundTotal, detail],
+    });
+
+    await tx.commit();
+    return {
+      migrated: true,
+      previousBank: previousBank,
+      playersTotal: playersTotal,
+      staffTotal: staffTotal,
+      fundTotal: fundTotal,
+      availableBank: previousBank,
+    };
+  } catch (e) {
+    try { await tx.rollback(); } catch (ignored) {}
+    throw e;
+  }
+}
+
+// Resumen para el panel del admin principal: fondo total, saldos de
+// jugadores, saldo operativo, disponible calculado en vivo y últimos
+// movimientos del fondo (auditoría en staff_movements).
+async function getHouseBankSummary() {
+  await migrateHouseBankToDisponible();
+
+  // Una sola lectura para que fondo, jugadores y operativo correspondan
+  // al mismo instante al calcular el disponible.
+  const totalsRes = await db.execute(`
+    SELECT
+      (SELECT balance FROM house_bank WHERE id = 1) AS fund_total,
+      (SELECT COALESCE(SUM(balance), 0) FROM users) AS players_total,
+      (SELECT COALESCE(SUM(balance), 0) FROM staff_wallets) AS staff_total
+  `);
+  const totals = totalsRes.rows[0] || {};
+  const fundTotal = Number(totals.fund_total) || 0;
+  const playersTotal = Number(totals.players_total) || 0;
+  const staffTotal = Number(totals.staff_total) || 0;
 
   const movementsRes = await db.execute({
     sql: `
       SELECT id, staff_key, staff_name, action_type, amount, balance_after, detail, created_at
       FROM staff_movements
-      WHERE action_type IN ('bank_add', 'bank_withdraw')
+      WHERE action_type IN ('bank_add', 'bank_withdraw', 'bank_migration')
       ORDER BY id DESC
       LIMIT 10
     `,
@@ -464,22 +581,25 @@ async function getHouseBankSummary() {
   });
 
   return {
-    bank: bank,
+    fundTotal: fundTotal,
     playersTotal: playersTotal,
     staffTotal: staffTotal,
-    grandTotal: bank + playersTotal + staffTotal,
+    availableBank: fundTotal - playersTotal - staffTotal,
     movements: movementsRes.rows,
   };
 }
 
-// Ajuste manual del banco por el admin principal. amount con signo:
-// positivo agrega fondo, negativo retira. UPDATE condicional atómico: el
-// banco nunca queda en negativo aunque dos ajustes lleguen al mismo
-// tiempo; retirar más de lo disponible se rechaza sin tocar el saldo.
+// Ajuste manual del FONDO TOTAL por el admin principal. amount con
+// signo: positivo agrega al fondo total, negativo retira del fondo
+// total. UPDATE condicional atómico: el fondo total nunca queda en
+// negativo aunque dos ajustes lleguen al mismo tiempo; retirar más que
+// el fondo total se rechaza sin tocar el saldo. El disponible puede
+// quedar en cero o negativo por saldos de jugadores/operativo: eso solo
+// se muestra como aviso y no bloquea la operación del casino.
 async function adjustHouseBank({ staffName, amount, detail }) {
   const numericAmount = Number(amount) || 0;
 
-  await db.execute("INSERT OR IGNORE INTO house_bank (id, balance) VALUES (1, 0)");
+  await migrateHouseBankToDisponible();
 
   const updateRes = await db.execute({
     sql: "UPDATE house_bank SET balance = balance + ?, updated_at = datetime('now') WHERE id = 1 AND balance + ? >= 0",
@@ -490,10 +610,10 @@ async function adjustHouseBank({ staffName, amount, detail }) {
     const bankRes = await db.execute("SELECT balance FROM house_bank WHERE id = 1");
     const current = Number(bankRes.rows[0] && bankRes.rows[0].balance) || 0;
     throw new Error(
-      "Fondo insuficiente en el banco para retirar $" +
-        Math.abs(numericAmount).toLocaleString("es-MX") +
-        ". Disponible: $" +
-        current.toLocaleString("es-MX") +
+      "Fondo total insuficiente para retirar " +
+        formatPesos(Math.abs(numericAmount)) +
+        ". Fondo total actual: " +
+        formatPesos(current) +
         "."
     );
   }
@@ -501,8 +621,9 @@ async function adjustHouseBank({ staffName, amount, detail }) {
   const balanceRes = await db.execute("SELECT balance FROM house_bank WHERE id = 1");
   const nextBalance = Number(balanceRes.rows[0].balance) || 0;
 
-  // Auditoría: quién, monto con signo, motivo (en detail) y fecha. Si el
-  // registro falla, el saldo ya quedó correcto.
+  // Auditoría: quién, monto con signo, motivo (en detail), fecha y
+  // balance_after = fondo total resultante. Si el registro falla, el
+  // fondo ya quedó correcto.
   try {
     await db.execute({
       sql: `
@@ -521,7 +642,7 @@ async function adjustHouseBank({ staffName, amount, detail }) {
     console.error("No se pudo registrar el movimiento del banco:", e);
   }
 
-  return { balance: nextBalance };
+  return { balance: nextBalance, fundTotal: nextBalance };
 }
 
 // ---------- Sesiones de juego con apuesta cobrada ----------
