@@ -154,7 +154,7 @@ async function createEvent(input) {
   }
 
   var liquidity = Number(input.seedLiquidity);
-  if (!liquidity || isNaN(liquidity) || liquidity <= 0) liquidity = 5000;
+  if (!liquidity || isNaN(liquidity) || liquidity <= 0) liquidity = 3000000000;
   var margin = Number(input.margin);
   if (isNaN(margin) || margin < 0 || margin >= 0.5) margin = 0.05;
   var maxBet = parseInt(input.maxBet, 10);
