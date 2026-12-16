@@ -186,6 +186,8 @@
   <div class="panel" id="sportsListPanel" style="display:none">
     <div class="section-title">Apuestas deportivas — eventos</div>
     <div id="sportsList"></div>
+    <button type="button" class="secondary" id="sportsHistoryBtn" style="display:none;margin-top:10px"></button>
+    <div id="sportsHistory" style="display:none"></div>
   </div>
 
   <!-- Historial de movimientos -->
@@ -199,6 +201,7 @@
 
 <script>
   var allUsers = [];
+  function fmtMoney(n) { n = Math.round(Number(n) || 0); return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString('es-MX'); }
   var STAFF_LABELS = {
     staff_1: 'Espinal (Colaborador 1)',
     staff_2: 'Alejandro (Colaborador 2)'
@@ -238,6 +241,8 @@
     sportsCreatePanel: document.getElementById('sportsCreatePanel'),
     sportsListPanel: document.getElementById('sportsListPanel'),
     sportsList: document.getElementById('sportsList'),
+    sportsHistoryBtn: document.getElementById('sportsHistoryBtn'),
+    sportsHistory: document.getElementById('sportsHistory'),
     spSport: document.getElementById('spSport'),
     spStartsAt: document.getElementById('spStartsAt'),
     spHome: document.getElementById('spHome'),
@@ -319,7 +324,7 @@
       left.appendChild(sub);
 
       var right = document.createElement('b');
-      right.textContent = '$' + Number(u.balance || 0);
+      right.textContent = fmtMoney(u.balance || 0);
 
       row.appendChild(left);
       row.appendChild(right);
@@ -327,7 +332,7 @@
 
       var opt = document.createElement('option');
       opt.value = u.telegram_id;
-      opt.textContent = formatLabel(u) + ' — $' + Number(u.balance || 0);
+      opt.textContent = formatLabel(u) + ' — ' + fmtMoney(u.balance || 0);
       el.userSelect.appendChild(opt);
     });
 
@@ -343,8 +348,8 @@
     var s1 = (wallets.staff_1 && wallets.staff_1.balance) || 0;
     var s2 = (wallets.staff_2 && wallets.staff_2.balance) || 0;
     el.walletsSummary.innerHTML =
-      '<div class="user-row"><span><b>Espinal</b> (Colaborador 1 · saldo operativo)</span><b>$' + Number(s1) + '</b></div>' +
-      '<div class="user-row"><span><b>Alejandro</b> (Colaborador 2 · saldo operativo)</span><b>$' + Number(s2) + '</b></div>';
+      '<div class="user-row"><span><b>Espinal</b> (Colaborador 1 · saldo operativo)</span><b>' + fmtMoney(s1) + '</b></div>' +
+      '<div class="user-row"><span><b>Alejandro</b> (Colaborador 2 · saldo operativo)</span><b>' + fmtMoney(s2) + '</b></div>';
   }
 
   function renderMovements(movements) {
@@ -370,7 +375,7 @@
       if (m.created_at) metaParts.push(m.created_at);
       if (m.target_user_id) metaParts.push('Jugador ID: ' + m.target_user_id);
       if (m.balance_after !== null && m.balance_after !== undefined) {
-        metaParts.push('Saldo op.: $' + Number(m.balance_after));
+        metaParts.push('Saldo op.: ' + fmtMoney(m.balance_after));
       }
       sub.textContent = metaParts.join(' · ');
 
@@ -380,7 +385,7 @@
       var amt = Number(m.amount || 0);
       var right = document.createElement('div');
       right.className = amt >= 0 ? 'pos' : 'neg';
-      right.textContent = (amt >= 0 ? '+$' : '-$') + Math.abs(amt);
+      right.textContent = (amt >= 0 ? '+' : '') + fmtMoney(amt);
 
       row.appendChild(left);
       row.appendChild(right);
@@ -450,7 +455,7 @@
 
       var roleText = 'Acceso: ' + roleLabel + (staffVal ? ' — ' + staffVal : '');
       if (!isAdmin && data.staffBalance !== null && data.staffBalance !== undefined) {
-        roleText += ' · Tu saldo operativo: $' + Number(data.staffBalance);
+        roleText += ' · Tu saldo operativo: ' + fmtMoney(data.staffBalance);
       }
       el.staffRole.textContent = roleText;
 
@@ -536,87 +541,124 @@
     return 'Empate';
   }
 
-  function renderSportsEvents(events) {
-    el.sportsList.innerHTML = '';
-    if (!events.length) {
-      el.sportsList.innerHTML = '<div class="user-meta">No hay eventos deportivos todavía.</div>';
-      return;
-    }
-    events.forEach(function(ev) {
-      var box = document.createElement('div');
-      box.style.cssText = 'border-top:1px solid rgba(255,255,255,0.08);padding:10px 0;font-size:12px';
+  var sportsHistoryOpen = false;
 
-      var title = document.createElement('div');
-      var statusText = ev.status === 'open'
-        ? (ev.closed ? 'Cerrado (ya inició, sin liquidar)' : 'Abierto')
-        : (ev.status === 'settled' ? 'Liquidado: ganó ' + spOutcomeLabel(ev, ev.result) : 'Anulado');
-      title.innerHTML = '';
-      var b = document.createElement('b');
-      b.style.color = 'var(--gold)';
-      b.textContent = ev.homeTeam + ' vs ' + ev.awayTeam;
-      title.appendChild(b);
-      title.appendChild(document.createTextNode(
-        ' · ' + ev.sportLabel + ' · ' +
-        new Date(ev.startsAt).toLocaleString('es-MX', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) +
-        ' · ' + statusText + ' · apostado $' + Math.round(ev.totalStaked)
-      ));
-      box.appendChild(title);
+  function renderSportsEventBox(ev) {
+    var box = document.createElement('div');
+    box.style.cssText = 'border-top:1px solid rgba(255,255,255,0.08);padding:10px 0;font-size:12px';
 
+    var title = document.createElement('div');
+    var statusText = ev.status === 'open'
+      ? (ev.closed ? 'Cerrado (ya inició, sin liquidar)' : 'Abierto')
+      : (ev.status === 'settled' ? 'Liquidado: ganó ' + spOutcomeLabel(ev, ev.result) : 'Anulado');
+    title.innerHTML = '';
+    var b = document.createElement('b');
+    b.style.color = 'var(--gold)';
+    b.textContent = ev.homeTeam + ' vs ' + ev.awayTeam;
+    title.appendChild(b);
+    title.appendChild(document.createTextNode(
+      ' · ' + ev.sportLabel + ' · ' +
+      new Date(ev.startsAt).toLocaleString('es-MX', { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' }) +
+      ' · ' + statusText + ' · apostado ' + fmtMoney(ev.totalStaked)
+    ));
+    box.appendChild(title);
+
+    ev.outcomes.forEach(function(outcome) {
+      var line = document.createElement('div');
+      line.className = 'user-meta';
+      var t = ev.totals[outcome];
+      line.textContent =
+        spOutcomeLabel(ev, outcome) + ': momio x' + Number(ev.odds[outcome]).toFixed(2) +
+        ' · pozo ' + fmtMoney(ev.pools[outcome]) +
+        ' · ' + t.bets + ' apuesta(s), ' + fmtMoney(t.staked) +
+        ' · si gana pagas ' + fmtMoney(t.potentialPayout) +
+        ' · neto casa ' + (ev.exposure[outcome] >= 0 ? '+' : '') + fmtMoney(ev.exposure[outcome]);
+      box.appendChild(line);
+    });
+
+    if (ev.status === 'open') {
+      var actions = document.createElement('div');
+      actions.className = 'row';
+      actions.style.marginTop = '6px';
       ev.outcomes.forEach(function(outcome) {
-        var line = document.createElement('div');
-        line.className = 'user-meta';
-        var t = ev.totals[outcome];
-        line.textContent =
-          spOutcomeLabel(ev, outcome) + ': momio x' + Number(ev.odds[outcome]).toFixed(2) +
-          ' · pozo $' + Math.round(ev.pools[outcome]) +
-          ' · ' + t.bets + ' apuesta(s), $' + Math.round(t.staked) +
-          ' · si gana pagas $' + Math.round(t.potentialPayout) +
-          ' · neto casa ' + (ev.exposure[outcome] >= 0 ? '+$' : '-$') + Math.abs(ev.exposure[outcome]);
-        box.appendChild(line);
-      });
-
-      if (ev.status === 'open') {
-        var actions = document.createElement('div');
-        actions.className = 'row';
-        actions.style.marginTop = '6px';
-        ev.outcomes.forEach(function(outcome) {
-          var btn = document.createElement('button');
-          btn.type = 'button';
-          btn.className = 'secondary';
-          btn.textContent = 'Ganó ' + spOutcomeLabel(ev, outcome);
-          btn.addEventListener('click', function() {
-            if (!confirm('¿Liquidar ' + ev.homeTeam + ' vs ' + ev.awayTeam + ' como ganador: ' +
-                spOutcomeLabel(ev, outcome) + '? Se paga a los ganadores y no se puede deshacer.')) return;
-            spApi('/api/admin/deportes/settle', { eventId: ev.id, result: outcome }).then(function(data) {
-              if (data.error) { alert(data.error); return; }
-              alert('Liquidado. Ganadores: ' + data.winners + ', pagado $' + data.paidOut + '.');
-              loadSports();
-              loadPanel();
-            }).catch(function() { alert('Error de conexión al liquidar.'); });
-          });
-          actions.appendChild(btn);
-        });
-        var voidBtn = document.createElement('button');
-        voidBtn.type = 'button';
-        voidBtn.className = 'secondary';
-        voidBtn.textContent = 'Anular (reembolsar)';
-        voidBtn.addEventListener('click', function() {
-          if (!confirm('¿Anular ' + ev.homeTeam + ' vs ' + ev.awayTeam +
-              '? Se reembolsa el monto íntegro de todas las apuestas.')) return;
-          spApi('/api/admin/deportes/void', { eventId: ev.id }).then(function(data) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'secondary';
+        btn.textContent = 'Ganó ' + spOutcomeLabel(ev, outcome);
+        btn.addEventListener('click', function() {
+          if (!confirm('¿Liquidar ' + ev.homeTeam + ' vs ' + ev.awayTeam + ' como ganador: ' +
+              spOutcomeLabel(ev, outcome) + '? Se paga a los ganadores y no se puede deshacer.')) return;
+          spApi('/api/admin/deportes/settle', { eventId: ev.id, result: outcome }).then(function(data) {
             if (data.error) { alert(data.error); return; }
-            alert('Evento anulado. Reembolsado $' + data.refunded + ' en ' + data.refundedBets + ' apuesta(s).');
+            alert('Liquidado. Ganadores: ' + data.winners + ', pagado ' + fmtMoney(data.paidOut) + '.');
             loadSports();
             loadPanel();
-          }).catch(function() { alert('Error de conexión al anular.'); });
+          }).catch(function() { alert('Error de conexión al liquidar.'); });
         });
-        actions.appendChild(voidBtn);
-        box.appendChild(actions);
-      }
+        actions.appendChild(btn);
+      });
+      var voidBtn = document.createElement('button');
+      voidBtn.type = 'button';
+      voidBtn.className = 'secondary';
+      voidBtn.textContent = 'Anular (reembolsar)';
+      voidBtn.addEventListener('click', function() {
+        if (!confirm('¿Anular ' + ev.homeTeam + ' vs ' + ev.awayTeam +
+            '? Se reembolsa el monto íntegro de todas las apuestas.')) return;
+        spApi('/api/admin/deportes/void', { eventId: ev.id }).then(function(data) {
+          if (data.error) { alert(data.error); return; }
+          alert('Evento anulado. Reembolsado ' + fmtMoney(data.refunded) + ' en ' + data.refundedBets + ' apuesta(s).');
+          loadSports();
+          loadPanel();
+        }).catch(function() { alert('Error de conexión al anular.'); });
+      });
+      actions.appendChild(voidBtn);
+      box.appendChild(actions);
+    }
 
-      el.sportsList.appendChild(box);
-    });
+    return box;
   }
+
+  function renderSportsEvents(events) {
+    el.sportsList.innerHTML = '';
+    el.sportsHistory.innerHTML = '';
+    if (!events.length) {
+      el.sportsList.innerHTML = '<div class="user-meta">No hay eventos deportivos todavía.</div>';
+      el.sportsHistoryBtn.style.display = 'none';
+      el.sportsHistory.style.display = 'none';
+      return;
+    }
+    var active = events.filter(function(ev) { return ev.status === 'open'; });
+    var history = events.filter(function(ev) { return ev.status !== 'open'; })
+      .sort(function(a, b) {
+        var diff = Date.parse(b.startsAt) - Date.parse(a.startsAt);
+        return diff !== 0 ? diff : b.id - a.id;
+      });
+
+    if (!active.length) {
+      el.sportsList.innerHTML = '<div class="user-meta">No hay eventos abiertos. Los liquidados y anulados están en el historial.</div>';
+    }
+    active.forEach(function(ev) { el.sportsList.appendChild(renderSportsEventBox(ev)); });
+
+    if (!history.length) {
+      el.sportsHistoryBtn.style.display = 'none';
+      el.sportsHistory.style.display = 'none';
+      return;
+    }
+    history.forEach(function(ev) { el.sportsHistory.appendChild(renderSportsEventBox(ev)); });
+    el.sportsHistoryBtn.style.display = '';
+    el.sportsHistory.style.display = sportsHistoryOpen ? '' : 'none';
+    el.sportsHistoryBtn.textContent = (sportsHistoryOpen ? 'Ocultar historial' : 'Ver historial') +
+      ' (' + history.length + ' evento' + (history.length === 1 ? '' : 's') + ' liquidado' +
+      (history.length === 1 ? '' : 's') + '/anulado' + (history.length === 1 ? '' : 's') + ')';
+  }
+
+  el.sportsHistoryBtn.addEventListener('click', function() {
+    sportsHistoryOpen = !sportsHistoryOpen;
+    el.sportsHistory.style.display = sportsHistoryOpen ? '' : 'none';
+    el.sportsHistoryBtn.textContent = el.sportsHistoryBtn.textContent
+      .replace(sportsHistoryOpen ? 'Ver historial' : 'Ocultar historial',
+               sportsHistoryOpen ? 'Ocultar historial' : 'Ver historial');
+  });
 
   function loadSports() {
     spApi('/api/admin/deportes/events').then(function(data) {
@@ -741,7 +783,7 @@
       }
       el.staffFundMsg.textContent =
         (fundAmt < 0 ? 'Saldo descontado correctamente. Nuevo saldo operativo de ' : 'Saldo operativo actualizado para ') +
-        (STAFF_LABELS[targetStaff] || targetStaff) + ': $' + data.balance;
+        (STAFF_LABELS[targetStaff] || targetStaff) + ': ' + fmtMoney(data.balance);
       el.staffFundAmount.value = '';
       syncFundButtonText();
       loadPanel();
@@ -785,7 +827,7 @@
         el.rechargeMsg.textContent = data.error;
         return;
       }
-      el.rechargeMsg.textContent = 'Listo (' + (isPayout ? 'Pago/descuento' : 'Recarga') + ') — nuevo saldo: $' + data.balance;
+      el.rechargeMsg.textContent = 'Listo (' + (isPayout ? 'Pago/descuento' : 'Recarga') + ') — nuevo saldo: ' + fmtMoney(data.balance);
       el.amount.value = '';
       loadPanel();
     })

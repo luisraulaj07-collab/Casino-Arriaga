@@ -55,6 +55,7 @@
 </div>
 
 <script>
+function fmtMoney(n){ n = Math.round(Number(n) || 0); return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString('es-MX'); }
   var webToken = localStorage.getItem('casino_token') || '';
   var initData = '';
 
@@ -128,7 +129,7 @@
   function refreshMe(){
     return api('/api/me').then(function(d){
       if(!d || d.error){ if(d && d.error) el.err.textContent = d.error; return; }
-      el.name.textContent = d.name; el.balance.textContent = '$'+d.balance;
+      el.name.textContent = d.name; el.balance.textContent = fmtMoney(d.balance);
     });
   }
 
@@ -153,11 +154,11 @@
       wheelEl.style.transform = 'rotate('+currentRotation+'deg)';
 
       setTimeout(function(){
-        el.balance.textContent = '$'+d.balance;
+        el.balance.textContent = fmtMoney(d.balance);
         var badgeColor = d.color==='red' ? 'var(--red)' : d.color==='black' ? 'var(--black)' : 'var(--green)';
         el.badgeWrap.innerHTML = '<span class="winning-badge" style="background:'+badgeColor+'">'+d.winNumber+'</span>';
         var cls = d.win ? 'win' : 'lose';
-        var txt = (d.win ? '¡Ganaste! ' : 'Perdiste. ') + 'Salió ' + d.winNumber + '. (' + (d.delta>=0?'+':'') + '$' + d.delta + ')';
+        var txt = (d.win ? '¡Ganaste! ' : 'Perdiste. ') + 'Salió ' + d.winNumber + '. (' + (d.delta>=0?'+':'') + fmtMoney(d.delta) + ')';
         el.msg.textContent = txt; el.msg.className = 'msg '+cls;
         el.betPanel.style.display = 'none';
         el.nextControls.style.display = '';
