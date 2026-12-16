@@ -59,6 +59,10 @@
     max-height: 240px;
     overflow-y: auto;
   }
+  .users-list {
+    max-height: 320px;
+    overflow-y: auto;
+  }
   .bank-total {
     font-size: 28px;
     font-weight: 800;
@@ -253,10 +257,11 @@
     <div class="msg" id="spCreateMsg"></div>
   </div>
 
-  <!-- Lista de jugadores -->
+  <!-- Lista de jugadores: por defecto solo con saldo, desplegable a todos -->
   <div class="panel span-2" id="usersPanel" style="display:none">
-    <div class="section-title">Jugadores</div>
-    <div id="usersList"></div>
+    <div class="section-title" id="usersTitle">Jugadores</div>
+    <div id="usersList" class="users-list"></div>
+    <button type="button" class="secondary" id="usersToggleBtn" style="display:none;margin-top:10px"></button>
   </div>
 
   <!-- Eventos deportivos: pozos, exposición y liquidación -->
@@ -279,6 +284,7 @@
 
 <script>
   var allUsers = [];
+  var usersShowAll = false;
   function fmtMoney(n) { n = Math.round(Number(n) || 0); return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString('es-MX'); }
   var STAFF_LABELS = {
     staff_1: 'Espinal (Colaborador 1)',
@@ -309,7 +315,9 @@
     staffFundMsg: document.getElementById('staffFundMsg'),
     userSearch: document.getElementById('userSearch'),
     usersPanel: document.getElementById('usersPanel'),
+    usersTitle: document.getElementById('usersTitle'),
     usersList: document.getElementById('usersList'),
+    usersToggleBtn: document.getElementById('usersToggleBtn'),
     rechargePanel: document.getElementById('rechargePanel'),
     userSelect: document.getElementById('userSelect'),
     actionType: document.getElementById('actionType'),
@@ -381,22 +389,48 @@
     var prevSelected = el.userSelect.value;
     var filtered = allUsers.filter(function(u) { return matchesSearch(u, term); });
 
+    el.usersTitle.textContent = 'Jugadores (' + allUsers.length + ')';
     el.usersList.innerHTML = '';
     el.userSelect.innerHTML = '';
 
+    // El selector de operación sigue con el filtro de búsqueda, como antes.
     if (!filtered.length) {
-      el.usersList.innerHTML = '<div class="user-meta">No se encontraron jugadores con ese filtro.</div>';
       var emptyOpt = document.createElement('option');
       emptyOpt.value = '';
       emptyOpt.textContent = 'Sin coincidencias';
       el.userSelect.appendChild(emptyOpt);
-      return;
     }
 
     var stillExists = false;
     filtered.forEach(function(u) {
       if (String(u.telegram_id) === String(prevSelected)) stillExists = true;
+      var opt = document.createElement('option');
+      opt.value = u.telegram_id;
+      opt.textContent = formatLabel(u) + ' — ' + fmtMoney(u.balance || 0);
+      el.userSelect.appendChild(opt);
+    });
 
+    if (stillExists) {
+      el.userSelect.value = prevSelected;
+    } else if (filtered.length === 1) {
+      el.userSelect.value = filtered[0].telegram_id;
+    }
+
+    // Lista compacta: con búsqueda se ven las coincidencias; sin búsqueda,
+    // solo jugadores con saldo salvo que se despliegue "Ver todos".
+    var withBalance = allUsers.filter(function(u) { return (u.balance || 0) > 0; });
+    var listed = term ? filtered : (usersShowAll ? allUsers : withBalance);
+    listed = listed.slice().sort(function(a, b) {
+      return (b.balance || 0) - (a.balance || 0);
+    });
+
+    if (!listed.length) {
+      el.usersList.innerHTML = '<div class="user-meta">' +
+        (term ? 'No se encontraron jugadores con ese filtro.' : 'Sin jugadores con saldo.') +
+        '</div>';
+    }
+
+    listed.forEach(function(u) {
       var row = document.createElement('div');
       row.className = 'user-row';
 
@@ -416,19 +450,23 @@
       row.appendChild(left);
       row.appendChild(right);
       el.usersList.appendChild(row);
-
-      var opt = document.createElement('option');
-      opt.value = u.telegram_id;
-      opt.textContent = formatLabel(u) + ' — ' + fmtMoney(u.balance || 0);
-      el.userSelect.appendChild(opt);
     });
 
-    if (stillExists) {
-      el.userSelect.value = prevSelected;
-    } else if (filtered.length === 1) {
-      el.userSelect.value = filtered[0].telegram_id;
+    // El botón solo hace falta si hay jugadores sin saldo que desplegar.
+    if (term || withBalance.length === allUsers.length) {
+      el.usersToggleBtn.style.display = 'none';
+    } else {
+      el.usersToggleBtn.style.display = '';
+      el.usersToggleBtn.textContent = usersShowAll
+        ? 'Ver menos'
+        : 'Ver todos (' + allUsers.length + ')';
     }
   }
+
+  el.usersToggleBtn.addEventListener('click', function() {
+    usersShowAll = !usersShowAll;
+    renderFilteredUsers();
+  });
 
   function renderWallets(wallets) {
     if (!wallets) return;
@@ -575,6 +613,7 @@
     sessionStorage.removeItem('cpg_staff_secret');
     sessionStorage.removeItem('cpg_staff_name');
     allUsers = [];
+    usersShowAll = false;
     el.secret.value = '';
     el.staffName.value = '';
     el.userSearch.value = '';
