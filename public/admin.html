@@ -76,14 +76,66 @@
     font-weight: 700;
     white-space: nowrap;
   }
+  /* Vista dashboard: cuadrícula responsiva de tarjetas */
+  .admin-shell {
+    max-width: 1280px;
+    width: 100%;
+  }
+  .admin-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+    align-items: start;
+  }
+  .admin-grid > .panel {
+    margin-bottom: 0;
+    min-width: 0;
+  }
+  .admin-grid input,
+  .admin-grid select {
+    min-width: 110px;
+  }
+  .user-row > *,
+  .mov-row > * {
+    min-width: 0;
+  }
+  @media (min-width: 701px) {
+    .admin-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .admin-grid > .span-all {
+      grid-column: 1 / -1;
+    }
+    .admin-grid > .span-2 {
+      grid-column: span 2;
+    }
+  }
+  @media (min-width: 1100px) {
+    .admin-grid {
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+    .admin-grid > .movements-card {
+      grid-column: span 1;
+    }
+  }
+  @media (max-width: 700px) {
+    .admin-shell {
+      padding: 16px 12px;
+      border-width: 6px;
+    }
+    .bank-total {
+      font-size: 24px;
+    }
+  }
 </style>
 </head>
 <body>
-<div class="table black" style="max-width:680px">
+<div class="table black admin-shell">
   <div class="brand">CASINO POR PINCHE GUSTO</div>
   <div class="brand-sub">PANEL DEL DEALER Y COLABORADORES</div>
 
-  <div class="panel">
+  <div class="admin-grid">
+  <div class="panel span-all">
     <div class="top-bar">
       <div class="staff-badge" id="staffRole">Acceso: Pendiente</div>
       <button type="button" class="btn-logout" id="logoutBtn" style="display:none">Cerrar sesión</button>
@@ -97,7 +149,7 @@
   </div>
 
   <!-- Banco del casino: fondo de la casa (solo admin principal) -->
-  <div class="panel" id="bankPanel" style="display:none">
+  <div class="panel span-all" id="bankPanel" style="display:none">
     <div class="section-title">🏦 Banco del casino</div>
     <div class="bank-total" id="bankBalance">$0</div>
     <div id="bankBreakdown" style="margin-bottom:10px"></div>
@@ -167,12 +219,6 @@
     </div>
   </div>
 
-  <!-- Lista de jugadores -->
-  <div class="panel" id="usersPanel" style="display:none">
-    <div class="section-title">Jugadores</div>
-    <div id="usersList"></div>
-  </div>
-
   <!-- Crear evento deportivo (momios dinámicos por pozos) -->
   <div class="panel" id="sportsCreatePanel" style="display:none">
     <div class="section-title">Apuestas deportivas — crear evento</div>
@@ -207,8 +253,14 @@
     <div class="msg" id="spCreateMsg"></div>
   </div>
 
+  <!-- Lista de jugadores -->
+  <div class="panel span-2" id="usersPanel" style="display:none">
+    <div class="section-title">Jugadores</div>
+    <div id="usersList"></div>
+  </div>
+
   <!-- Eventos deportivos: pozos, exposición y liquidación -->
-  <div class="panel" id="sportsListPanel" style="display:none">
+  <div class="panel span-2" id="sportsListPanel" style="display:none">
     <div class="section-title">Apuestas deportivas — eventos</div>
     <div id="sportsList"></div>
     <button type="button" class="secondary" id="sportsHistoryBtn" style="display:none;margin-top:10px"></button>
@@ -216,9 +268,10 @@
   </div>
 
   <!-- Historial de movimientos -->
-  <div class="panel" id="movementsPanel" style="display:none">
+  <div class="panel span-2 movements-card" id="movementsPanel" style="display:none">
     <div class="section-title">Historial de movimientos</div>
     <div id="movementsList" class="mov-list"></div>
+  </div>
   </div>
 
   <a class="lobby-link" href="index.html">← Volver a la mesa principal</a>
