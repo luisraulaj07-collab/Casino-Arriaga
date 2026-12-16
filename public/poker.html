@@ -164,6 +164,7 @@
   <a href="/" style="color: #38bdf8; text-decoration: none; font-size: 0.85rem;">← Volver al Lobby</a>
 
   <script>
+    function fmtNum(n){ return Math.round(Number(n) || 0).toLocaleString('es-MX'); }
     const tg = window.Telegram.WebApp;
     tg.expand();
     const initData = tg.initData || '';
@@ -182,7 +183,7 @@
         const data = await res.json();
         if (data.error) throw new Error(data.error);
         document.getElementById('username').innerText = data.name;
-        document.getElementById('balance').innerText = data.balance;
+        document.getElementById('balance').innerText = fmtNum(data.balance);
       } catch (e) {
         document.getElementById('username').innerText = 'Modo Invitado / Error';
       }
@@ -208,7 +209,7 @@
             return;
           }
 
-          document.getElementById('balance').innerText = data.balance;
+          document.getElementById('balance').innerText = fmtNum(data.balance);
           currentHand = data.hand;
           heldCards = [false, false, false, false, false];
           gameState = 'hold_selection';
@@ -239,14 +240,14 @@
           }
 
           currentHand = data.hand;
-          document.getElementById('balance').innerText = data.balance;
+          document.getElementById('balance').innerText = fmtNum(data.balance);
           renderCards(true); // Mostrar sin selección de retención
 
           // data.delta es la ganancia NETA (premio - apuesta).
           const net = data.delta;
           let msg = '';
           if (net > 0) {
-            msg = `¡Ganaste ${net} fichas con ${data.result.toUpperCase()}!`;
+            msg = `¡Ganaste ${fmtNum(net)} fichas con ${data.result.toUpperCase()}!`;
             document.getElementById('message').style.color = '#4ade80';
           } else if (net === 0) {
             msg = `Recuperaste tu apuesta con ${data.result.toUpperCase()}.`;

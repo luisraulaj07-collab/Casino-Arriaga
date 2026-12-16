@@ -60,6 +60,7 @@
 </div>
 
 <script>
+function fmtMoney(n){ n = Math.round(Number(n) || 0); return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString('es-MX'); }
   var webToken = localStorage.getItem('casino_token') || '';
   var initData = '';
 
@@ -114,7 +115,7 @@
   function refreshMe(){
     return api('/api/me').then(function(d){
       if(!d || d.error){ if(d && d.error) el.err.textContent = d.error; return; }
-      el.name.textContent = d.name; el.balance.textContent = '$'+d.balance;
+      el.name.textContent = d.name; el.balance.textContent = fmtMoney(d.balance);
     });
   }
   function setMsg(t, cls){ el.msg.textContent = t; el.msg.className = 'msg' + (cls?(' '+cls):''); }
@@ -155,7 +156,7 @@
       if(d.error){ el.err.textContent = d.error; return; }
       currentHand = d.hand;
       holds = [false,false,false,false,false];
-      el.balance.textContent = '$'+d.balance;
+      el.balance.textContent = fmtMoney(d.balance);
       renderHand(currentHand, true);
       setMsg('Toca las cartas que quieras conservar, luego cambia el resto.');
       phase = 'draw';
@@ -171,10 +172,10 @@
       if(d.error){ el.err.textContent = d.error; return; }
       currentHand = d.hand;
       renderHand(currentHand, false);
-      el.balance.textContent = '$'+d.balance;
+      el.balance.textContent = fmtMoney(d.balance);
       var label = resultLabels[d.result] || d.result;
       var cls = d.mult > 0 ? 'win' : 'lose';
-      setMsg(label + (d.mult>0 ? ' — Ganaste ($'+(d.delta)+')' : ' ($'+d.delta+')'), cls);
+      setMsg(label + (d.mult>0 ? ' — Ganaste ('+fmtMoney(d.delta)+')' : ' ('+fmtMoney(d.delta)+')'), cls);
       el.drawControls.style.display = 'none';
       el.nextControls.style.display = '';
     });

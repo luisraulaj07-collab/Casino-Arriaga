@@ -87,7 +87,7 @@ function api(path, body){
   });
 }
 function say(t, c){ $('msg').textContent = t; $('msg').className = 'msg' + (c?' '+c:''); }
-function money(n){ return '$' + Math.round(n); }
+function money(n){ n = Math.round(Number(n) || 0); return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString('es-MX'); }
 
 function build(){
   var g = $('g'); g.innerHTML = '';

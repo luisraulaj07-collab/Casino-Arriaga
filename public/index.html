@@ -165,6 +165,7 @@
 </div>
 
 <script>
+function fmtMoney(n){ n = Math.round(Number(n) || 0); return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString('es-MX'); }
   const webToken = localStorage.getItem('casino_token') || '';
   const savedUserRaw = localStorage.getItem('casino_user');
   let savedUser = null;
@@ -221,7 +222,7 @@
       return;
     }
     document.getElementById('name').textContent = data.name;
-    document.getElementById('balance').textContent = '$' + Number(data.balance || 0);
+    document.getElementById('balance').textContent = fmtMoney(data.balance || 0);
     document.getElementById('modalUser').textContent = data.username || data.name || '—';
   })
   .catch(function(err) {

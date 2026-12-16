@@ -93,7 +93,7 @@ function api(path, body){
   });
 }
 function setMsg(t,c){ $('msg').textContent=t; $('msg').className='msg'+(c?' '+c:''); }
-function money(n){ return '$'+Math.round(n); }
+function money(n){ n = Math.round(Number(n) || 0); return (n < 0 ? '-$' : '$') + Math.abs(n).toLocaleString('es-MX'); }
 function renderCard(el, card, hidden){
   if(hidden){ el.className='hcard back'; el.innerHTML='?'; return; }
   el.className='hcard'+((card.suit==='♥'||card.suit==='♦')?' red':'');
