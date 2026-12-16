@@ -70,6 +70,27 @@
     margin: 2px 0 8px;
     word-break: break-all;
   }
+  .bank-total.bank-negative {
+    color: #f08080;
+  }
+  .bank-available-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--gold-dim);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  .bank-warning {
+    display: none;
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border: 1px solid rgba(240,128,128,0.55);
+    border-radius: 6px;
+    background: rgba(240,128,128,0.14);
+    color: #f49b9b;
+    font-size: 12px;
+    font-weight: 700;
+  }
   .pos {
     color: #7fd88f;
     font-weight: 700;
@@ -152,21 +173,24 @@
     <div class="error" id="err"></div>
   </div>
 
-  <!-- Banco del casino: fondo de la casa (solo admin principal) -->
+  <!-- Banco del casino: disponible = fondo total - jugadores - operativo
+       (solo admin principal) -->
   <div class="panel span-all" id="bankPanel" style="display:none">
     <div class="section-title">🏦 Banco del casino</div>
+    <div class="bank-available-label">Disponible para apuestas</div>
     <div class="bank-total" id="bankBalance">$0</div>
+    <div class="bank-warning" id="bankWarning">Sin fondo disponible para aceptar apuestas</div>
     <div id="bankBreakdown" style="margin-bottom:10px"></div>
     <div class="row" style="flex-wrap:wrap">
       <input type="number" id="bankAmount" step="1" min="1" placeholder="Monto">
       <input type="text" id="bankReason" placeholder="Motivo (opcional)">
     </div>
     <div class="row" style="flex-wrap:wrap">
-      <button id="bankAddBtn">Agregar fondo</button>
-      <button type="button" class="secondary" id="bankWithdrawBtn">Retirar</button>
+      <button id="bankAddBtn">Agregar al fondo total</button>
+      <button type="button" class="secondary" id="bankWithdrawBtn">Retirar del fondo total</button>
     </div>
     <div class="msg" id="bankMsg"></div>
-    <div class="section-title" style="margin-top:12px">Últimos movimientos del banco</div>
+    <div class="section-title" style="margin-top:12px">Últimos movimientos del fondo total</div>
     <div id="bankMovements" class="mov-list"></div>
   </div>
 
@@ -300,6 +324,7 @@
     err: document.getElementById('err'),
     bankPanel: document.getElementById('bankPanel'),
     bankBalance: document.getElementById('bankBalance'),
+    bankWarning: document.getElementById('bankWarning'),
     bankBreakdown: document.getElementById('bankBreakdown'),
     bankAmount: document.getElementById('bankAmount'),
     bankReason: document.getElementById('bankReason'),
@@ -478,18 +503,23 @@
   }
 
   // ---------- Banco del casino (solo admin principal) ----------
+  // Disponible para apuestas = fondo total - jugadores - operativo.
   function renderBank(data) {
     if (!data) return;
-    el.bankBalance.textContent = fmtMoney(data.bank || 0);
+    var availableBank = Number(data.availableBank || 0);
+    el.bankBalance.textContent = fmtMoney(availableBank);
+    el.bankBalance.classList.toggle('bank-negative', availableBank <= 0);
+    el.bankWarning.style.display = availableBank <= 0 ? 'block' : 'none';
     el.bankBreakdown.innerHTML =
-      '<div class="user-row"><span>En saldos de jugadores</span><b>' + fmtMoney(data.playersTotal || 0) + '</b></div>' +
-      '<div class="user-row"><span>En saldo operativo de colaboradores</span><b>' + fmtMoney(data.staffTotal || 0) + '</b></div>' +
-      '<div class="user-row"><span><b>Total general en el casino</b></span><b>' + fmtMoney(data.grandTotal || 0) + '</b></div>';
+      '<div class="user-row"><span>Fondo total</span><b>' + fmtMoney(data.fundTotal || 0) + '</b></div>' +
+      '<div class="user-row"><span>(−) En saldos de jugadores</span><b>' + fmtMoney(data.playersTotal || 0) + '</b></div>' +
+      '<div class="user-row"><span>(−) En saldo operativo de colaboradores</span><b>' + fmtMoney(data.staffTotal || 0) + '</b></div>' +
+      '<div class="user-row"><span><b>= Disponible para apuestas</b></span><b>' + fmtMoney(availableBank) + '</b></div>';
 
     el.bankMovements.innerHTML = '';
     var movements = data.movements || [];
     if (!movements.length) {
-      el.bankMovements.innerHTML = '<div class="user-meta">Sin movimientos del banco aún.</div>';
+      el.bankMovements.innerHTML = '<div class="user-meta">Sin movimientos del fondo total aún.</div>';
       return;
     }
     movements.forEach(function(m) {
@@ -505,7 +535,7 @@
       var metaParts = [];
       if (m.created_at) metaParts.push(m.created_at);
       if (m.balance_after !== null && m.balance_after !== undefined) {
-        metaParts.push('Banco: ' + fmtMoney(m.balance_after));
+        metaParts.push('Fondo total: ' + fmtMoney(m.balance_after));
       }
       sub.textContent = metaParts.join(' · ');
       left.appendChild(title);
@@ -544,7 +574,7 @@
     var reason = el.bankReason.value.trim();
     var verb = isAdd ? 'agregar' : 'retirar';
     if (!confirm('¿' + (isAdd ? 'Agregar' : 'Retirar') + ' ' + fmtMoney(rawAmount) +
-        (isAdd ? ' al banco del casino?' : ' del banco del casino?') +
+        (isAdd ? ' al fondo total del casino?' : ' del fondo total del casino?') +
         (reason ? '\nMotivo: ' + reason : ''))) return;
 
     spApi('/api/admin/bank/adjust', {
@@ -557,11 +587,13 @@
       }
       renderBank(data);
       el.bankMsg.textContent = 'Listo: se ' + (isAdd ? 'agregaron' : 'retiraron') + ' ' +
-        fmtMoney(rawAmount) + '. Nuevo total del banco: ' + fmtMoney(data.bank);
+        fmtMoney(rawAmount) + (isAdd ? ' al fondo total. ' : ' del fondo total. ') +
+        'Fondo total: ' + fmtMoney(data.fundTotal) +
+        '. Disponible para apuestas: ' + fmtMoney(data.availableBank) + '.';
       el.bankAmount.value = '';
       el.bankReason.value = '';
     }).catch(function() {
-      el.bankMsg.textContent = 'Error de conexión al ' + verb + ' fondo del banco.';
+      el.bankMsg.textContent = 'Error de conexión al ' + verb + ' fondo total.';
     });
   }
 
@@ -588,8 +620,9 @@
       if (m.created_at) metaParts.push(m.created_at);
       if (m.target_user_id) metaParts.push('Jugador ID: ' + m.target_user_id);
       if (m.balance_after !== null && m.balance_after !== undefined) {
-        var isBankMov = m.action_type === 'bank_add' || m.action_type === 'bank_withdraw';
-        metaParts.push((isBankMov ? 'Banco: ' : 'Saldo op.: ') + fmtMoney(m.balance_after));
+        var isBankMov = m.action_type === 'bank_add' || m.action_type === 'bank_withdraw' ||
+          m.action_type === 'bank_migration';
+        metaParts.push((isBankMov ? 'Fondo total: ' : 'Saldo op.: ') + fmtMoney(m.balance_after));
       }
       sub.textContent = metaParts.join(' · ');
 
@@ -627,6 +660,8 @@
     el.logoutBtn.style.display = 'none';
     el.bankPanel.style.display = 'none';
     el.bankBalance.textContent = '$0';
+    el.bankBalance.classList.remove('bank-negative');
+    el.bankWarning.style.display = 'none';
     el.bankBreakdown.innerHTML = '';
     el.bankAmount.value = '';
     el.bankReason.value = '';

@@ -457,11 +457,12 @@ app.post('/api/admin/staff-fund', requireStaffOrAdmin, requireOnlyAdmin, async f
   }
 });
 
-// Banco del casino (fondo de la casa): SOLO el admin principal. Es su
-// control de fondo: el total del banco, el desglose de dónde está el
-// dinero (jugadores + saldo operativo + banco = total general) y los
-// últimos movimientos. El banco solo se mueve con ajustes manuales del
-// admin; NO bloquea pagos de juegos, apuestas deportivas ni recargas.
+// Banco del casino: SOLO el admin principal. house_bank es el FONDO
+// TOTAL de la casa; el disponible para apuestas se calcula en vivo como
+// fondo total - saldos de jugadores - saldo operativo. El fondo solo se
+// mueve con ajustes manuales del admin; el disponible en cero o negativo
+// es solo un aviso visual y NO bloquea pagos de juegos, apuestas
+// deportivas ni recargas.
 app.post('/api/admin/bank', requireStaffOrAdmin, requireOnlyAdmin, async function (req, res) {
   try {
     var summary = await getHouseBankSummary();
@@ -471,10 +472,11 @@ app.post('/api/admin/bank', requireStaffOrAdmin, requireOnlyAdmin, async functio
   }
 });
 
-// Ajuste manual del banco: amount con signo (positivo agrega fondo,
-// negativo retira) y motivo opcional. Retirar más de lo disponible se
-// rechaza sin tocar el saldo (actualización atómica condicional en db.js).
-// Cada movimiento queda en auditoría.
+// Ajuste manual del FONDO TOTAL: amount con signo (positivo agrega al
+// fondo total, negativo retira del fondo total) y motivo opcional.
+// Retirar más que el fondo total se rechaza sin tocar el saldo
+// (actualización atómica condicional en db.js). Cada movimiento queda
+// en auditoría y la respuesta trae el disponible recalculado.
 app.post('/api/admin/bank/adjust', requireStaffOrAdmin, requireOnlyAdmin, async function (req, res) {
   try {
     var limitKey = req.ip || 'sin-ip';
@@ -485,15 +487,15 @@ app.post('/api/admin/bank/adjust', requireStaffOrAdmin, requireOnlyAdmin, async 
 
     var amount = parseInt(req.body.amount, 10);
     if (!amount || isNaN(amount) || amount === 0) {
-      return res.status(400).json({ error: 'Ingresa un monto distinto de 0 (positivo para agregar fondo, negativo para retirar).' });
+      return res.status(400).json({ error: 'Ingresa un monto distinto de 0 (positivo para agregar al fondo total, negativo para retirar del fondo total).' });
     }
     var reason = String(req.body.reason || '').trim().slice(0, 200);
     var isAdd = amount > 0;
     var absAmount = Math.abs(amount);
 
     var detail = (isAdd
-      ? 'Banco del casino: agregado fondo (+$' + absAmount.toLocaleString('es-MX') + ')'
-      : 'Banco del casino: retirado fondo (-$' + absAmount.toLocaleString('es-MX') + ')') +
+      ? 'Banco del casino: agregado al fondo total (+$' + absAmount.toLocaleString('es-MX') + ')'
+      : 'Banco del casino: retirado del fondo total (-$' + absAmount.toLocaleString('es-MX') + ')') +
       (reason ? ' · ' + reason : '') + ' por ' + req.staff.staffName;
 
     await adjustHouseBank({
