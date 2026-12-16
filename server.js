@@ -21,6 +21,8 @@ const {
   adjustStaffWallet,
   logAdminMovement,
   listStaffMovements,
+  getHouseBankSummary,
+  adjustHouseBank,
   saveGameSession,
   updateGameSession,
   deleteGameSession,
@@ -109,6 +111,9 @@ var staffLimiter = createRateLimiter(10 * 60 * 1000, 20, 15 * 60 * 1000);
 // Restablecimiento de contraseñas: máximo 20 por IP cada 10 minutos
 // (cuentan todos los intentos, no solo los fallidos), bloqueo de 15 min.
 var resetPasswordLimiter = createRateLimiter(10 * 60 * 1000, 20, 15 * 60 * 1000);
+// Ajustes del banco del casino: máximo 20 por IP cada 10 minutos
+// (cuentan todos los intentos), bloqueo de 15 min.
+var bankLimiter = createRateLimiter(10 * 60 * 1000, 20, 15 * 60 * 1000);
 
 app.get('/', function (req, res) {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
@@ -447,6 +452,59 @@ app.post('/api/admin/staff-fund', requireStaffOrAdmin, requireOnlyAdmin, async f
     });
 
     res.json({ ok: true, balance: result.balance });
+  } catch (e) {
+    res.status(400).json({ error: e.message });
+  }
+});
+
+// Banco del casino (fondo de la casa): SOLO el admin principal. Es su
+// control de fondo: el total del banco, el desglose de dónde está el
+// dinero (jugadores + saldo operativo + banco = total general) y los
+// últimos movimientos. El banco solo se mueve con ajustes manuales del
+// admin; NO bloquea pagos de juegos, apuestas deportivas ni recargas.
+app.post('/api/admin/bank', requireStaffOrAdmin, requireOnlyAdmin, async function (req, res) {
+  try {
+    var summary = await getHouseBankSummary();
+    res.json(summary);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// Ajuste manual del banco: amount con signo (positivo agrega fondo,
+// negativo retira) y motivo opcional. Retirar más de lo disponible se
+// rechaza sin tocar el saldo (actualización atómica condicional en db.js).
+// Cada movimiento queda en auditoría.
+app.post('/api/admin/bank/adjust', requireStaffOrAdmin, requireOnlyAdmin, async function (req, res) {
+  try {
+    var limitKey = req.ip || 'sin-ip';
+    if (bankLimiter.isBlocked(limitKey)) {
+      return res.status(429).json({ error: 'Demasiados ajustes del banco. Espera 15 minutos e inténtalo de nuevo.' });
+    }
+    bankLimiter.recordFailure(limitKey);
+
+    var amount = parseInt(req.body.amount, 10);
+    if (!amount || isNaN(amount) || amount === 0) {
+      return res.status(400).json({ error: 'Ingresa un monto distinto de 0 (positivo para agregar fondo, negativo para retirar).' });
+    }
+    var reason = String(req.body.reason || '').trim().slice(0, 200);
+    var isAdd = amount > 0;
+    var absAmount = Math.abs(amount);
+
+    var detail = (isAdd
+      ? 'Banco del casino: agregado fondo (+$' + absAmount.toLocaleString('es-MX') + ')'
+      : 'Banco del casino: retirado fondo (-$' + absAmount.toLocaleString('es-MX') + ')') +
+      (reason ? ' · ' + reason : '') + ' por ' + req.staff.staffName;
+
+    await adjustHouseBank({
+      staffName: req.staff.staffName,
+      amount: amount,
+      detail: detail
+    });
+
+    var summary = await getHouseBankSummary();
+    summary.ok = true;
+    res.json(summary);
   } catch (e) {
     res.status(400).json({ error: e.message });
   }
