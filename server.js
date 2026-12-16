@@ -4,6 +4,7 @@ const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
 const bcrypt = require('bcryptjs');
+const crypto = require('crypto');
 const jwt = require('jsonwebtoken');
 const db = require('./db');
 const {
@@ -13,6 +14,7 @@ const {
   getUserByUsername,
   getUserByEmail,
   createWebUser,
+  updateUserPasswordHash,
   listUsers,
   applyDelta,
   getStaffWallets,
@@ -104,6 +106,9 @@ function createRateLimiter(windowMs, maxAttempts, blockMs) {
 var loginLimiter = createRateLimiter(10 * 60 * 1000, 10, 15 * 60 * 1000);
 // Panel admin/colaboradores: 20 intentos cada 10 minutos por IP, bloqueo de 15 min.
 var staffLimiter = createRateLimiter(10 * 60 * 1000, 20, 15 * 60 * 1000);
+// Restablecimiento de contraseñas: máximo 20 por IP cada 10 minutos
+// (cuentan todos los intentos, no solo los fallidos), bloqueo de 15 min.
+var resetPasswordLimiter = createRateLimiter(10 * 60 * 1000, 20, 15 * 60 * 1000);
 
 app.get('/', function (req, res) {
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
@@ -314,6 +319,59 @@ function requireOnlyAdmin(req, res, next) {
   next();
 }
 
+// Contraseña temporal legible para pasársela al jugador por mensaje:
+// 10 caracteres alfanuméricos sin caracteres ambiguos (0/O, 1/l/I).
+function generateTemporaryPassword() {
+  var alphabet = 'ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789';
+  var out = '';
+  for (var i = 0; i < 10; i++) {
+    out += alphabet[crypto.randomInt(alphabet.length)];
+  }
+  return out;
+}
+
+// ---------- Cambio de contraseña del jugador ----------
+// El jugador autenticado cambia su contraseña conociendo la actual. Es el
+// paso que sigue a un restablecimiento: entra con la temporal que le pasó
+// el admin y aquí pone la suya.
+app.post('/api/auth/change-password', requireTelegramUser, async function (req, res) {
+  try {
+    var currentPassword = String(req.body.currentPassword || '');
+    var newPassword = String(req.body.newPassword || '');
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Ingresa tu contraseña actual y la nueva.' });
+    }
+    if (newPassword.length < 6) {
+      return res.status(400).json({ error: 'La contraseña nueva debe tener al menos 6 caracteres.' });
+    }
+
+    var limitKey = (req.ip || 'sin-ip') + ':change:' + req.tgUser.id;
+    if (loginLimiter.isBlocked(limitKey)) {
+      return res.status(429).json({ error: 'Demasiados intentos. Espera 15 minutos e inténtalo de nuevo.' });
+    }
+
+    var user = await getUser(req.tgUser.id);
+    if (!user || !user.password_hash) {
+      return res.status(400).json({ error: 'Tu cuenta no tiene contraseña web. Entra con tu usuario y contraseña para cambiarla.' });
+    }
+
+    var valid = await bcrypt.compare(currentPassword, user.password_hash);
+    if (!valid) {
+      loginLimiter.recordFailure(limitKey);
+      return res.status(401).json({ error: 'La contraseña actual es incorrecta.' });
+    }
+
+    var passwordHash = await bcrypt.hash(newPassword, 10);
+    await updateUserPasswordHash(user.telegram_id, passwordHash);
+    loginLimiter.reset(limitKey);
+    return res.json({ ok: true });
+  } catch (e) {
+    console.error('Error en /api/auth/change-password:', e);
+    return res.status(500).json({ error: 'No se pudo cambiar la contraseña.' });
+  }
+});
+
 // ---------- Perfil / saldo ----------
 app.post('/api/me', requireTelegramUser, async function (req, res) {
   try {
@@ -391,6 +449,70 @@ app.post('/api/admin/staff-fund', requireStaffOrAdmin, requireOnlyAdmin, async f
     res.json({ ok: true, balance: result.balance });
   } catch (e) {
     res.status(400).json({ error: e.message });
+  }
+});
+
+// Restablecimiento de contraseña de un jugador: SOLO el admin principal.
+// Genera una contraseña temporal, guarda su hash bcrypt y devuelve la
+// temporal en texto plano UNA sola vez en esta respuesta para que el admin
+// se la pase al jugador por mensaje. La temporal nunca se guarda ni se
+// registra en logs en texto plano. La contraseña anterior deja de
+// funcionar de inmediato. Los colaboradores reciben 403 siempre, sin
+// revelar si el usuario existe.
+app.post('/api/admin/reset-password', requireStaffOrAdmin, requireOnlyAdmin, async function (req, res) {
+  try {
+    var limitKey = req.ip || 'sin-ip';
+    if (resetPasswordLimiter.isBlocked(limitKey)) {
+      return res.status(429).json({ error: 'Demasiados restablecimientos. Espera 15 minutos e inténtalo de nuevo.' });
+    }
+    resetPasswordLimiter.recordFailure(limitKey);
+
+    var username = String(req.body.username || '').trim().toLowerCase().replace(/^@/, '');
+    var telegramId = parseInt(req.body.telegramId, 10);
+
+    var user = null;
+    if (username) {
+      user = await getUserByUsername(username);
+    } else if (telegramId) {
+      user = await getUser(telegramId);
+    } else {
+      return res.status(400).json({ error: 'Escribe el nombre de usuario del jugador.' });
+    }
+
+    if (!user) {
+      return res.status(404).json({ error: 'No existe un jugador con ese usuario.' });
+    }
+
+    var temporaryPassword = generateTemporaryPassword();
+    var passwordHash = await bcrypt.hash(temporaryPassword, 10);
+    var updated = await updateUserPasswordHash(user.telegram_id, passwordHash);
+    if (!updated) {
+      return res.status(404).json({ error: 'No existe un jugador con ese usuario.' });
+    }
+
+    // Registro de auditoría sin la contraseña: quién restableció a quién.
+    try {
+      await logAdminMovement({
+        staffKey: 'admin',
+        staffName: req.staff.staffName,
+        actionType: 'password_reset',
+        targetUserId: user.telegram_id,
+        amount: 0,
+        detail: 'Contraseña restablecida por ' + req.staff.staffName +
+          ' para @' + (user.username || user.telegram_id)
+      });
+    } catch (e) {
+      console.error('No se pudo registrar el restablecimiento en el historial:', e);
+    }
+
+    return res.json({
+      ok: true,
+      username: user.username || null,
+      temporaryPassword: temporaryPassword
+    });
+  } catch (e) {
+    console.error('Error en /api/admin/reset-password:', e);
+    return res.status(500).json({ error: 'No se pudo restablecer la contraseña.' });
   }
 });
 

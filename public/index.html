@@ -117,6 +117,7 @@
 
     <div class="top-actions">
       <button type="button" class="btn-secondary" id="openWithdraw">💸 Retirar saldo</button>
+      <button type="button" class="btn-secondary" id="openChangePassword">🔑 Cambiar contraseña</button>
       <button type="button" class="btn-secondary" id="logoutBtn">Cerrar sesión</button>
     </div>
 
@@ -146,6 +147,20 @@
     <p>2. Tu <strong>enlace del juego</strong> para el envío, o bien tu <strong>ID de Binance</strong> para hacer la transferencia.</p>
     <p style="font-size:.82rem; color:#94a3b8;">¿Necesitas recargar? Contacta a los administradores. Equivalencia: 1M de Diplomacy = 1M de fichas · 1T de Rival Region = 6M de fichas · 1 peso MXN = 1M de fichas · 1USD = 20M de fichas.</p>
     <button type="button" class="btn-secondary" style="width:100%; margin-top:8px;" id="closeWithdraw">Entendido</button>
+  </div>
+</div>
+
+<!-- Modal de cambio de contraseña -->
+<div class="modal-backdrop" id="changePasswordModal">
+  <div class="modal-card">
+    <h3>Cambiar contraseña</h3>
+    <p>Escribe tu contraseña actual (o la temporal que te pasó el admin) y la nueva.</p>
+    <input type="password" id="currentPassword" placeholder="Contraseña actual" style="width:100%;margin-bottom:8px;box-sizing:border-box">
+    <input type="password" id="newPassword" placeholder="Contraseña nueva (mínimo 6 caracteres)" style="width:100%;margin-bottom:8px;box-sizing:border-box">
+    <input type="password" id="confirmNewPassword" placeholder="Repite la contraseña nueva" style="width:100%;margin-bottom:8px;box-sizing:border-box">
+    <div class="error" id="changePasswordMsg"></div>
+    <button type="button" class="btn-secondary" style="width:100%; margin-top:8px;" id="submitChangePassword">Cambiar contraseña</button>
+    <button type="button" class="btn-secondary" style="width:100%; margin-top:8px;" id="closeChangePassword">Cancelar</button>
   </div>
 </div>
 
@@ -220,6 +235,65 @@
 
   document.getElementById('closeWithdraw').addEventListener('click', function() {
     document.getElementById('withdrawModal').classList.remove('open');
+  });
+
+  // Cambiar contraseña: solo tiene sentido con sesión web (usuario y
+  // contraseña); en la Mini App de Telegram no hay contraseña que cambiar.
+  if (!webToken) {
+    document.getElementById('openChangePassword').style.display = 'none';
+  }
+
+  document.getElementById('openChangePassword').addEventListener('click', function() {
+    document.getElementById('changePasswordMsg').textContent = '';
+    document.getElementById('changePasswordModal').classList.add('open');
+  });
+
+  document.getElementById('closeChangePassword').addEventListener('click', function() {
+    document.getElementById('changePasswordModal').classList.remove('open');
+  });
+
+  document.getElementById('submitChangePassword').addEventListener('click', function() {
+    var msg = document.getElementById('changePasswordMsg');
+    var currentPassword = document.getElementById('currentPassword').value;
+    var newPassword = document.getElementById('newPassword').value;
+    var confirmNewPassword = document.getElementById('confirmNewPassword').value;
+    msg.textContent = '';
+    if (!currentPassword || !newPassword) {
+      msg.textContent = 'Ingresa tu contraseña actual y la nueva.';
+      return;
+    }
+    if (newPassword.length < 6) {
+      msg.textContent = 'La contraseña nueva debe tener al menos 6 caracteres.';
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      msg.textContent = 'La contraseña nueva no coincide con la confirmación.';
+      return;
+    }
+    fetch('/api/auth/change-password', {
+      method: 'POST',
+      headers: headers,
+      body: JSON.stringify({
+        token: webToken,
+        currentPassword: currentPassword,
+        newPassword: newPassword
+      })
+    })
+    .then(function(r) { return r.json(); })
+    .then(function(data) {
+      if (data.error) {
+        msg.textContent = data.error;
+        return;
+      }
+      document.getElementById('currentPassword').value = '';
+      document.getElementById('newPassword').value = '';
+      document.getElementById('confirmNewPassword').value = '';
+      document.getElementById('changePasswordModal').classList.remove('open');
+      document.getElementById('err').textContent = 'Contraseña actualizada. Úsala la próxima vez que inicies sesión.';
+    })
+    .catch(function() {
+      msg.textContent = 'Error de conexión al cambiar la contraseña.';
+    });
   });
 
   document.getElementById('logoutBtn').addEventListener('click', function() {
