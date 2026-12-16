@@ -122,6 +122,26 @@
     <div class="msg" id="rechargeMsg"></div>
   </div>
 
+  <!-- Restablecer contraseña de un jugador (solo admin principal) -->
+  <div class="panel" id="resetPasswordPanel" style="display:none">
+    <div class="section-title">Restablecer contraseña</div>
+    <div class="user-meta" style="margin-bottom:8px">
+      Genera una contraseña temporal para un jugador que olvidó la suya.
+      La contraseña anterior deja de funcionar de inmediato. La temporal se
+      muestra una sola vez: cópiala y pásasela al jugador por mensaje para
+      que entre y la cambie.
+    </div>
+    <div class="row" style="flex-wrap:wrap">
+      <input type="text" id="resetUsername" placeholder="Usuario del jugador (ej. juanperez)">
+      <button id="resetPasswordBtn">Generar temporal</button>
+    </div>
+    <div class="msg" id="resetPasswordMsg"></div>
+    <div class="row" id="resetPasswordResult" style="display:none;flex-wrap:wrap;align-items:center">
+      <code id="resetPasswordValue" style="font-size:16px;color:var(--gold);letter-spacing:1px"></code>
+      <button type="button" class="secondary" id="resetPasswordCopyBtn">Copiar</button>
+    </div>
+  </div>
+
   <!-- Lista de jugadores -->
   <div class="panel" id="usersPanel" style="display:none">
     <div class="section-title">Jugadores</div>
@@ -208,6 +228,13 @@
     rechargeMsg: document.getElementById('rechargeMsg'),
     movementsPanel: document.getElementById('movementsPanel'),
     movementsList: document.getElementById('movementsList'),
+    resetPasswordPanel: document.getElementById('resetPasswordPanel'),
+    resetUsername: document.getElementById('resetUsername'),
+    resetPasswordBtn: document.getElementById('resetPasswordBtn'),
+    resetPasswordMsg: document.getElementById('resetPasswordMsg'),
+    resetPasswordResult: document.getElementById('resetPasswordResult'),
+    resetPasswordValue: document.getElementById('resetPasswordValue'),
+    resetPasswordCopyBtn: document.getElementById('resetPasswordCopyBtn'),
     sportsCreatePanel: document.getElementById('sportsCreatePanel'),
     sportsListPanel: document.getElementById('sportsListPanel'),
     sportsList: document.getElementById('sportsList'),
@@ -379,6 +406,11 @@
     el.staffRole.textContent = 'Acceso: Pendiente';
     el.logoutBtn.style.display = 'none';
     el.staffFundPanel.style.display = 'none';
+    el.resetPasswordPanel.style.display = 'none';
+    el.resetUsername.value = '';
+    el.resetPasswordMsg.textContent = '';
+    el.resetPasswordResult.style.display = 'none';
+    el.resetPasswordValue.textContent = '';
     el.rechargePanel.style.display = 'none';
     el.usersPanel.style.display = 'none';
     el.movementsPanel.style.display = 'none';
@@ -424,9 +456,11 @@
 
       if (isAdmin) {
         el.staffFundPanel.style.display = '';
+        el.resetPasswordPanel.style.display = '';
         renderWallets(data.wallets);
       } else {
         el.staffFundPanel.style.display = 'none';
+        el.resetPasswordPanel.style.display = 'none';
       }
 
       el.usersPanel.style.display = allUsers.length ? '' : 'none';
@@ -628,6 +662,52 @@
       spRefreshPreview();
       loadSports();
     }).catch(function() { el.spCreateMsg.textContent = 'Error de conexión al crear el evento.'; });
+  });
+
+  // ---------- Restablecer contraseña (solo admin principal) ----------
+  el.resetPasswordBtn.addEventListener('click', function() {
+    el.resetPasswordMsg.textContent = '';
+    el.resetPasswordResult.style.display = 'none';
+    el.resetPasswordValue.textContent = '';
+    var username = el.resetUsername.value.trim().replace(/^@/, '');
+    if (!username) {
+      el.resetPasswordMsg.textContent = 'Escribe el nombre de usuario del jugador.';
+      return;
+    }
+    if (!confirm('¿Restablecer la contraseña de @' + username +
+        '? La contraseña anterior dejará de funcionar de inmediato y se generará una temporal.')) return;
+
+    spApi('/api/admin/reset-password', { username: username }).then(function(data) {
+      if (data.error) {
+        el.resetPasswordMsg.textContent = data.error;
+        return;
+      }
+      el.resetPasswordMsg.textContent =
+        'Contraseña temporal para @' + (data.username || username) +
+        ' (se muestra una sola vez, cópiala ahora):';
+      el.resetPasswordValue.textContent = data.temporaryPassword;
+      el.resetPasswordResult.style.display = '';
+    }).catch(function() {
+      el.resetPasswordMsg.textContent = 'Error de conexión al restablecer la contraseña.';
+    });
+  });
+
+  el.resetPasswordCopyBtn.addEventListener('click', function() {
+    var value = el.resetPasswordValue.textContent;
+    if (!value) return;
+    function done() { el.resetPasswordCopyBtn.textContent = '¡Copiada!'; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(value).then(done).catch(function() {});
+    } else {
+      var range = document.createRange();
+      range.selectNodeContents(el.resetPasswordValue);
+      var selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      try { document.execCommand('copy'); done(); } catch (e) {}
+      selection.removeAllRanges();
+    }
+    setTimeout(function() { el.resetPasswordCopyBtn.textContent = 'Copiar'; }, 2000);
   });
 
   el.loadBtn.addEventListener('click', loadPanel);

@@ -248,6 +248,17 @@ async function createWebUser({ username, passwordHash, email, firstName }) {
   return await getUser(userId);
 }
 
+// Actualiza el hash de contraseña de un usuario (restablecimiento por el
+// admin o cambio hecho por el propio jugador). Solo se guarda el hash
+// bcrypt, nunca la contraseña en texto plano.
+async function updateUserPasswordHash(telegramId, passwordHash) {
+  const res = await db.execute({
+    sql: "UPDATE users SET password_hash = ? WHERE telegram_id = ?",
+    args: [passwordHash, telegramId],
+  });
+  return res.rowsAffected || 0;
+}
+
 async function listUsers() {
   const res = await db.execute(
     "SELECT telegram_id, username, first_name, email, balance, created_at FROM users ORDER BY first_name"
@@ -458,6 +469,7 @@ module.exports = {
   getUserByUsername,
   getUserByEmail,
   createWebUser,
+  updateUserPasswordHash,
   listUsers,
   applyDelta,
   getStaffWallets,
