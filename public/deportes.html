@@ -24,6 +24,10 @@
 .payout{font-size:13px;color:var(--gold);font-weight:700;white-space:nowrap}
 .closed-tag{font-size:11px;font-weight:700;color:#e08585;text-transform:uppercase;letter-spacing:.5px}
 .my-bets{margin-top:16px}
+.my-bets-head{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.my-bets-head .section-title{margin-bottom:0}
+.my-bets-toggle{background:transparent;border:1px solid var(--gold-dim);color:var(--gold);border-radius:999px;padding:4px 12px;font-size:11px;font-weight:700;cursor:pointer;flex:none}
+.my-bets-list.expanded{max-height:320px;overflow-y:auto;padding-right:4px}
 .my-bet{display:flex;justify-content:space-between;gap:8px;padding:8px 0;border-top:1px solid rgba(255,255,255,.08);font-size:12px}
 .my-bet .meta{color:var(--gold-dim);font-size:11px}
 .st-pending{color:var(--gold);font-weight:700}
@@ -49,8 +53,11 @@
   <div id="events"></div>
 
   <div class="my-bets">
-    <div class="section-title">Mis apuestas deportivas</div>
-    <div id="myBets"></div>
+    <div class="my-bets-head">
+      <div class="section-title" id="myBetsTitle">Mis apuestas deportivas</div>
+      <button type="button" class="my-bets-toggle" id="myBetsToggle" style="display:none"></button>
+    </div>
+    <div id="myBets" class="my-bets-list"></div>
   </div>
 
   <a class="lobby-link" href="index.html">← Volver a la mesa principal</a>
@@ -83,6 +90,10 @@ var S = null, offset = 0;
 // Selección por evento: { eventId: { outcome, amount } } para no perderla
 // cuando la lista se refresca sola cada pocos segundos.
 var selections = {};
+// Historial compacto: por defecto pendientes + últimas 5 liquidadas;
+// el estado desplegado sobrevive al refresco automático cada 5 s.
+var myBetsExpanded = false;
+var MY_BETS_SETTLED_SHOWN = 5;
 
 function api(path, body){
   var headers = { 'Content-Type': 'application/json' };
@@ -234,13 +245,35 @@ function renderEvents(){
 
 function renderMyBets(){
   var box = $('myBets');
+  var scrollTop = box.scrollTop;
   box.innerHTML = '';
+  $('myBetsTitle').textContent = 'Mis apuestas deportivas' +
+    (S.myBets.length ? ' (' + S.myBets.length + ')' : '');
+  var toggle = $('myBetsToggle');
   if (!S.myBets.length) {
+    toggle.style.display = 'none';
+    box.className = 'my-bets-list';
     box.innerHTML = '<div class="empty">Todavía no tienes apuestas deportivas.</div>';
     return;
   }
+  // Compacto: todas las pendientes + las últimas liquidadas.
+  // S.myBets viene de más reciente a más antigua.
+  var settledShown = 0;
+  var visible = myBetsExpanded ? S.myBets : S.myBets.filter(function(b){
+    if (b.status === 'pending') return true;
+    settledShown++;
+    return settledShown <= MY_BETS_SETTLED_SHOWN;
+  });
+  var hidden = S.myBets.length - visible.length;
+  if (hidden > 0 || myBetsExpanded) {
+    toggle.style.display = '';
+    toggle.textContent = myBetsExpanded ? 'Ver menos' : 'Ver historial completo (' + S.myBets.length + ')';
+  } else {
+    toggle.style.display = 'none';
+  }
+  box.className = 'my-bets-list' + (myBetsExpanded ? ' expanded' : '');
   var statusText = { pending: 'Pendiente', won: 'Ganada', lost: 'Perdida', refunded: 'Reembolsada' };
-  S.myBets.forEach(function(b){
+  visible.forEach(function(b){
     var row = document.createElement('div');
     row.className = 'my-bet';
     var left = document.createElement('div');
@@ -270,7 +303,13 @@ function renderMyBets(){
     row.appendChild(right);
     box.appendChild(row);
   });
+  if (myBetsExpanded) box.scrollTop = scrollTop;
 }
+
+$('myBetsToggle').addEventListener('click', function(){
+  myBetsExpanded = !myBetsExpanded;
+  if (S) renderMyBets();
+});
 
 function render(){
   $('balance').textContent = money(S.balance);
