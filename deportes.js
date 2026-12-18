@@ -457,6 +457,129 @@ async function voidEvent(eventId) {
   }
 }
 
+// ---------- Admin principal: apuestas individuales de un evento ----------
+// Solo pendientes: son las únicas cancelables. El endpoint que la expone
+// es requireOnlyAdmin; el staff ni ve la lista ni el botón.
+async function listEventBetsAdmin(eventId) {
+  var event = await getEventRow(db, eventId);
+  if (!event) return { error: 'El evento no existe.' };
+  var res = await db.execute({
+    sql: `SELECT b.id, b.user_id, b.outcome, b.amount, b.locked_odd, b.created_at,
+                 u.username, u.first_name
+          FROM sports_bets b LEFT JOIN users u ON u.telegram_id = b.user_id
+          WHERE b.event_id = ? AND b.status = 'pending'
+          ORDER BY b.id ASC`,
+    args: [event.id]
+  });
+  return {
+    ok: true,
+    eventId: Number(event.id),
+    closed: event.status !== 'open' || Date.now() >= Date.parse(event.starts_at),
+    bets: res.rows.map(function (b) {
+      return {
+        id: Number(b.id),
+        userId: Number(b.user_id),
+        username: b.username || null,
+        firstName: b.first_name || null,
+        outcome: b.outcome,
+        amount: Number(b.amount),
+        lockedOdd: Number(b.locked_odd),
+        potentialPayout: Math.round(Number(b.amount) * Number(b.locked_odd)),
+        createdAt: b.created_at
+      };
+    })
+  };
+}
+
+// ---------- Admin principal: cancelar UNA apuesta antes del inicio ----------
+// Reembolso íntegro al jugador y la apuesta sale del pozo, así los
+// momios se recalculan solos con el mecanismo de siempre. Idempotente:
+// el UPDATE condicional pending → refunded solo deja pasar a la primera
+// cancelación; la segunda no reembolsa nada. Todo en una transacción de
+// escritura, incluida la auditoría en staff_movements.
+async function cancelBet(betId, adminName) {
+  var tx = await db.transaction('write');
+  try {
+    var betRes = await tx.execute({
+      sql: 'SELECT * FROM sports_bets WHERE id = ?',
+      args: [betId]
+    });
+    var bet = betRes.rows[0];
+    if (!bet) {
+      await tx.rollback();
+      return { error: 'La apuesta no existe.' };
+    }
+    if (bet.status !== 'pending') {
+      await tx.rollback();
+      return { error: 'Esa apuesta ya no está pendiente (estado: ' + bet.status + '). No se reembolsó nada de nuevo.' };
+    }
+
+    var event = await getEventRow(tx, bet.event_id);
+    if (!event || event.status !== 'open') {
+      await tx.rollback();
+      return { error: 'El evento ya fue liquidado o anulado; no se puede cancelar la apuesta.' };
+    }
+    if (Date.now() >= Date.parse(event.starts_at)) {
+      await tx.rollback();
+      return { error: 'El partido ya inició; ya no se puede cancelar la apuesta.' };
+    }
+
+    var flip = await tx.execute({
+      sql: "UPDATE sports_bets SET status = 'refunded' WHERE id = ? AND status = 'pending'",
+      args: [bet.id]
+    });
+    if (!flip.rowsAffected) {
+      await tx.rollback();
+      return { error: 'Esa apuesta ya fue cancelada. No se reembolsó nada de nuevo.' };
+    }
+
+    var amount = Number(bet.amount);
+    var balance = await applyDeltaTx(
+      tx, Number(bet.user_id), amount, 'deportes',
+      'Reembolso: apuesta cancelada por el administrador en ' +
+        event.home_team + ' vs ' + event.away_team +
+        ' (' + bet.outcome + ' x' + Number(bet.locked_odd).toFixed(2) + ')'
+    );
+
+    // Sale del pozo: los momios mostrados se reajustan solos.
+    await tx.execute({
+      sql: 'UPDATE sports_events SET ' + POOL_COLUMN[bet.outcome] + ' = ' + POOL_COLUMN[bet.outcome] + ' - ? WHERE id = ?',
+      args: [amount, event.id]
+    });
+
+    var userRes = await tx.execute({
+      sql: 'SELECT username FROM users WHERE telegram_id = ?',
+      args: [bet.user_id]
+    });
+    var playerLabel = userRes.rows[0] && userRes.rows[0].username
+      ? '@' + userRes.rows[0].username
+      : 'jugador ' + bet.user_id;
+    await tx.execute({
+      sql: `INSERT INTO staff_movements
+              (staff_key, staff_name, action_type, target_user_id, amount, balance_after, detail)
+            VALUES ('admin', ?, 'sports_bet_cancel', ?, ?, ?, ?)`,
+      args: [
+        adminName || 'Admin', Number(bet.user_id), amount, balance,
+        'Apuesta deportiva cancelada por ' + (adminName || 'Admin') + ': ' + playerLabel +
+          ' en ' + event.home_team + ' vs ' + event.away_team +
+          ' (' + bet.outcome + ' x' + Number(bet.locked_odd).toFixed(2) + '), reembolso $' + amount
+      ]
+    });
+
+    await tx.commit();
+    return {
+      ok: true,
+      betId: Number(bet.id),
+      eventId: Number(event.id),
+      refunded: amount,
+      balance: balance
+    };
+  } catch (e) {
+    try { await tx.rollback(); } catch (ignored) {}
+    throw e;
+  }
+}
+
 module.exports = {
   SPORTS: SPORTS,
   createEvent: createEvent,
@@ -465,6 +588,8 @@ module.exports = {
   placeBet: placeBet,
   settleEvent: settleEvent,
   voidEvent: voidEvent,
+  listEventBetsAdmin: listEventBetsAdmin,
+  cancelBet: cancelBet,
   _currentOdds: currentOdds,
   _seedPools: seedPools
 };
