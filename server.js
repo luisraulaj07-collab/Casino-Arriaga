@@ -1392,6 +1392,29 @@ app.post('/api/admin/deportes/void', requireStaffOrAdmin, requireOnlyAdmin, asyn
   }
 });
 
+// Apuestas individuales y cancelación de una apuesta: solo admin
+// principal, igual que liquidar/anular. El staff recibe 403 siempre y
+// la UI ni siquiera le muestra los botones.
+app.post('/api/admin/deportes/bets', requireStaffOrAdmin, requireOnlyAdmin, async function (req, res) {
+  try {
+    var r = await deportes.listEventBetsAdmin(parseInt(req.body.eventId, 10));
+    if (r.error) return res.status(400).json(r);
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/admin/deportes/cancel-bet', requireStaffOrAdmin, requireOnlyAdmin, async function (req, res) {
+  try {
+    var r = await deportes.cancelBet(parseInt(req.body.betId, 10), req.staff.staffName);
+    if (r.error) return res.status(400).json(r);
+    res.json(r);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 
 // ---------- GESTIÓN DE WEBSOCKETS (PÓKER MULTIJUGADOR) ----------
 const multiplayerPokerRooms = {};

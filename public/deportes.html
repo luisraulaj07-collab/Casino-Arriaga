@@ -193,8 +193,15 @@ function renderEvents(){
       var input = document.createElement('input');
       input.type = 'number';
       input.min = '1';
+      input.inputMode = 'numeric';
       input.placeholder = 'Monto';
       input.value = sel.amount || '';
+      input.dataset.amountFor = ev.id;
+      // Al salir del campo se aplica el refresco que quedó en pausa
+      // mientras escribía (ver render()).
+      input.addEventListener('blur', function(){
+        if (eventsRenderPending) { eventsRenderPending = false; renderEvents(); }
+      });
       var payout = document.createElement('span');
       payout.className = 'payout';
       var betBtn = document.createElement('button');
@@ -311,9 +318,20 @@ $('myBetsToggle').addEventListener('click', function(){
   if (S) renderMyBets();
 });
 
+var eventsRenderPending = false;
+
 function render(){
   $('balance').textContent = money(S.balance);
-  renderEvents();
+  // Si el jugador está escribiendo un monto, NO reconstruir las tarjetas:
+  // renderEvents() destruye el input enfocado y el celular cierra el
+  // teclado a media escritura. Los momios se refrescan al salir del
+  // campo; el saldo y el historial sí se actualizan en cada poll.
+  var active = document.activeElement;
+  if (active && active.dataset && active.dataset.amountFor) {
+    eventsRenderPending = true;
+  } else {
+    renderEvents();
+  }
   renderMyBets();
 }
 

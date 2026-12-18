@@ -709,6 +709,10 @@
       var isAdmin = (!Array.isArray(data) && data.isAdmin !== undefined)
         ? Boolean(data.isAdmin)
         : (roleLabel.toLowerCase().indexOf('admin') !== -1 || roleLabel.toLowerCase().indexOf('dealer') !== -1);
+      // Liquidar, anular y cancelar apuestas es solo del admin principal:
+      // a los operadores ni se les muestran esos botones (el servidor
+      // además les responde 403 si lo intentan por fuera de la UI).
+      spIsAdmin = isAdmin;
 
       var roleText = 'Acceso: ' + roleLabel + (staffVal ? ' — ' + staffVal : '');
       if (!isAdmin && data.staffBalance !== null && data.staffBalance !== undefined) {
@@ -802,6 +806,8 @@
   }
 
   var sportsHistoryOpen = false;
+  var spIsAdmin = false;
+  var spOpenBets = {}; // eventId -> true si la lista de apuestas está desplegada
 
   function renderSportsEventBox(ev) {
     var box = document.createElement('div');
@@ -836,7 +842,7 @@
       box.appendChild(line);
     });
 
-    if (ev.status === 'open') {
+    if (ev.status === 'open' && spIsAdmin) {
       var actions = document.createElement('div');
       actions.className = 'row';
       actions.style.marginTop = '6px';
@@ -873,9 +879,93 @@
       });
       actions.appendChild(voidBtn);
       box.appendChild(actions);
+
+      // Apuestas individuales con cancelación (solo admin principal y
+      // solo antes de que inicie el partido).
+      if (!ev.closed) {
+        var pendingCount = ev.outcomes.reduce(function(sum, outcome) {
+          return sum + (ev.totals[outcome] ? ev.totals[outcome].bets : 0);
+        }, 0);
+        var betsBox = document.createElement('div');
+        betsBox.style.cssText = 'margin-top:6px;display:' + (spOpenBets[ev.id] ? '' : 'none');
+        var betsBtn = document.createElement('button');
+        betsBtn.type = 'button';
+        betsBtn.className = 'secondary';
+        betsBtn.textContent = (spOpenBets[ev.id] ? 'Ocultar apuestas' : 'Ver apuestas') +
+          ' (' + pendingCount + ')';
+        betsBtn.addEventListener('click', function() {
+          spOpenBets[ev.id] = !spOpenBets[ev.id];
+          if (spOpenBets[ev.id]) {
+            betsBox.style.display = '';
+            renderEventBets(ev, betsBox);
+          } else {
+            betsBox.style.display = 'none';
+          }
+          betsBtn.textContent = (spOpenBets[ev.id] ? 'Ocultar apuestas' : 'Ver apuestas') +
+            ' (' + pendingCount + ')';
+        });
+        var betsRow = document.createElement('div');
+        betsRow.className = 'row';
+        betsRow.style.marginTop = '6px';
+        betsRow.appendChild(betsBtn);
+        box.appendChild(betsRow);
+        box.appendChild(betsBox);
+        if (spOpenBets[ev.id]) renderEventBets(ev, betsBox);
+      }
     }
 
     return box;
+  }
+
+  function renderEventBets(ev, betsBox) {
+    betsBox.innerHTML = '<div class="user-meta">Cargando apuestas…</div>';
+    spApi('/api/admin/deportes/bets', { eventId: ev.id }).then(function(data) {
+      if (data.error) {
+        betsBox.innerHTML = '';
+        var errLine = document.createElement('div');
+        errLine.className = 'user-meta';
+        errLine.textContent = data.error;
+        betsBox.appendChild(errLine);
+        return;
+      }
+      betsBox.innerHTML = '';
+      if (!data.bets.length) {
+        betsBox.innerHTML = '<div class="user-meta">Sin apuestas pendientes en este evento.</div>';
+        return;
+      }
+      data.bets.forEach(function(bet) {
+        var row = document.createElement('div');
+        row.className = 'row';
+        row.style.cssText = 'align-items:center;gap:8px;margin-top:4px';
+        var label = document.createElement('span');
+        label.className = 'user-meta';
+        var player = bet.username ? '@' + bet.username
+          : (bet.firstName || ('jugador ' + bet.userId));
+        label.textContent = player + ' · ' + spOutcomeLabel(ev, bet.outcome) +
+          ' · ' + fmtMoney(bet.amount) + ' x' + Number(bet.lockedOdd).toFixed(2) +
+          ' · cobra ' + fmtMoney(bet.potentialPayout);
+        row.appendChild(label);
+        var cancelBtn = document.createElement('button');
+        cancelBtn.type = 'button';
+        cancelBtn.className = 'secondary';
+        cancelBtn.textContent = 'Cancelar apuesta';
+        cancelBtn.addEventListener('click', function() {
+          if (!confirm('¿Cancelar la apuesta de ' + player + ' (' + fmtMoney(bet.amount) +
+              ' a ' + spOutcomeLabel(ev, bet.outcome) + ') en ' + ev.homeTeam + ' vs ' +
+              ev.awayTeam + '? Se le reembolsa el monto íntegro y la apuesta sale del pozo.')) return;
+          spApi('/api/admin/deportes/cancel-bet', { betId: bet.id }).then(function(r) {
+            if (r.error) { alert(r.error); return; }
+            alert('Apuesta cancelada. Reembolsado ' + fmtMoney(r.refunded) + ' a ' + player + '.');
+            loadSports();
+            loadPanel();
+          }).catch(function() { alert('Error de conexión al cancelar la apuesta.'); });
+        });
+        row.appendChild(cancelBtn);
+        betsBox.appendChild(row);
+      });
+    }).catch(function() {
+      betsBox.innerHTML = '<div class="user-meta">Error de conexión al cargar las apuestas.</div>';
+    });
   }
 
   function renderSportsEvents(events) {
